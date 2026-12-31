@@ -23,10 +23,10 @@ export function exportPng({ canvas, resolution, airport, ringKm, feed }) {
   out.height = h * OUT_SCALE + footerPx;
   const ctx = out.getContext('2d');
 
-  ctx.imageSmoothingEnabled = false;
+  ctx.imageSmoothingEnabled = canvas.width > w;
   ctx.fillStyle = '#0a0b0c';
   ctx.fillRect(0, 0, out.width, out.height);
-  ctx.drawImage(canvas, 0, 0, w, h, 0, 0, w * OUT_SCALE, h * OUT_SCALE);
+  ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, 0, 0, w * OUT_SCALE, h * OUT_SCALE);
 
   /* ── 信息栏 ── */
   ctx.fillStyle = '#131517';
@@ -51,7 +51,7 @@ export function exportPng({ canvas, resolution, airport, ringKm, feed }) {
   // 窄屏或大像素档位下分行布局，避免英文机场名与时间戳叠在一起。
   const code = `${airport.icao} / ${airport.iata}`;
   const fullName = `${airport.cn} · ${airport.en}`;
-  const info = `${srcName} · ${ringKm}km 量程 · ${when}`;
+  const info = `${srcName} · ${ringKm} km 半径 · ${when}`;
   const nameX = pad + ctx.measureText(code).width + 14;
   const name = nameX + ctx.measureText(fullName).width <= out.width - pad ? fullName : airport.cn;
   const stack = nameX + ctx.measureText(name).width + 20 + ctx.measureText(info).width > out.width - pad;

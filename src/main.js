@@ -29,26 +29,18 @@ function detectRepo() {
 async function boot() {
   const store = createStore();
   const settings = store.get();
-
-  /* ── 1) 机场 ── */
   const saved = AIRPORT_BY_ICAO[settings.airportIcao];
   const airport = saved || recommendAirport();
   store.set({ airportIcao: airport.icao }, { silent: true });
   store.set({ airport }, { silent: true });
-
-  /* ── 2) 舞台 ── */
   const canvas = $('screen');
   const stage = createStage({ canvas, settings });
-
   stage.setRing(settings.ringKm);
   stage.zoomTo(settings.zoomIndex);
-
   const actions = {};
   const chrome = createChrome({ store, actions });
   const card = createInfoCard({ actions });
   const viewport = $('viewport');
-
-  /* ── 会话态 ── */
   let frame = [];
   let hoverHex = null;
   let selectedHex = store.get().selectedHex;
@@ -58,10 +50,9 @@ async function boot() {
   let booted = false;
   let airportVersion = 0;
   let pausedFeed = null;
+  let fittedObservation = 0;
   const narrow = window.matchMedia('(max-width: 940px)');
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-
-  /* ── 4) 数据管线 ── */
   const pipeline = createPipeline({
     store,
     getRelayUrl: () => store.get().relayUrl,
@@ -74,8 +65,6 @@ async function boot() {
       return CLAMP(Math.round(kmToNm(viewRadiusKm) * 1.15), 10, 250);
     },
   });
-
-  /* ── 5) 动作 ── */
   Object.assign(actions, {
     openPicker: () => picker.open(),
     togglePause: () => {
@@ -86,6 +75,7 @@ async function boot() {
     },
     resetView: () => {
       stage.resetView();
+      store.set({ overview: false });
       store.set({ zoomIndex: VIEW.defaultZoomIndex }); // 档位复位必须写回 store，否则下次滚轮跨档跳变
       setFollow(null);
       chrome.syncControls(store.get());
@@ -98,15 +88,24 @@ async function boot() {
       stage.resetView();
       stage.setRing(ringKm);
       stage.zoomTo(zoomIndex);
-      store.set({ ringKm, zoomIndex });
+      store.set({ ringKm, zoomIndex, overview: true });
       chrome.syncControls(settings);
       chrome.setStatus(statusOf());
+    },
+    retry: () => pipeline.notifyConfigChanged(),
+    preview: (hex) => {
+      hoverHex = hex;
+      card.highlight(hex);
+    },
+    pan: (x, y) => {
+      store.set({ overview: false });
+      stage.panBy(x, y);
     },
     screenshot: () => exportPng({
       canvas,
       resolution: stage.resolution,
       airport: store.get().airport,
-      ringKm: store.get().ringKm,
+      ringKm: settings.pixelMode ? settings.ringKm : +(settings.ringKm / stage.view.zoomMult).toFixed(1),
       feed: pausedFeed || settings.feed,
     }),
     toggleFullscreen: () => {
@@ -119,11 +118,14 @@ async function boot() {
       }
     },
     setPanelOpen: (open) => {
+      actions.preview(null);
       chrome.setPanelOpen(open);
+      if (open && !selectedHex) card.setNearby(frame, settings.airport, settings.feed.state);
       requestAnimationFrame(() => handleResize());
     },
     setRing: (km) => {
       if (!VIEW.rings.includes(km)) return;
+      actions.resetView();
       store.set({ ringKm: km });
       stage.setRing(km);
       chrome.syncControls(store.get());
@@ -133,7 +135,7 @@ async function boot() {
       const idx = store.get().zoomIndex + dir;
       const clamped = CLAMP(idx, 0, VIEW.zoomMults.length - 1);
       if (clamped === store.get().zoomIndex && dir !== 0) return;
-      store.set({ zoomIndex: clamped });
+      store.set({ zoomIndex: clamped, overview: false });
       stage.zoomTo(clamped, anchor);
       chrome.setStatus(statusOf());
     },
@@ -144,21 +146,15 @@ async function boot() {
     },
     setToggle: (key, val) => {
       store.set({ [key]: val });
-      if (key === 'crt') chrome.setCrtEnabled(val);
+      chrome.syncControls(settings);
+      if (key === 'pixelMode') handleResize();
     },
     saveRelay: (url) => {
       store.set({ relayUrl: url });
       clearFrame();
       pipeline.notifyConfigChanged();
     },
-    focusTarget: (hex) => {
-      const item = frame.find((f) => f.hex === hex);
-      if (!item) return;
-      stage.focusOn(item.lat, item.lon);
-      store.set({ zoomIndex: stage.view.zoomIndex });
-      chrome.setStatus(statusOf());
-      setSelected(hex);
-    },
+    focusTarget: (hex) => setSelected(hex),
     toggleFollow: () => setFollow(followHex ? null : selectedHex),
     getRelayUrl: () => store.get().relayUrl,
     getFollow: () => followHex,
@@ -167,10 +163,8 @@ async function boot() {
     hover: (x, y) => {
       const item = stage.pick(x, y, frame, 14);
       const next = item ? item.hex : null;
-      if (next !== hoverHex) {
-        hoverHex = next;
-        canvas.style.cursor = next ? 'pointer' : '';
-      }
+      if (next !== hoverHex) actions.preview(next);
+      canvas.style.cursor = next ? 'pointer' : '';
     },
     pickAtClient: (clientX, clientY) => {
       const rect = canvas.getBoundingClientRect();
@@ -179,52 +173,58 @@ async function boot() {
     },
     zoom: (dir, anchor) => actions.zoomBy(dir, anchor),
   });
-
   const picker = createPicker({
     current: () => store.get().airport.icao,
     onPick: (ap) => selectAirport(ap),
   });
-
   bindInputs({
     canvas,
     stage,
     actions,
     isPickerOpen: () => picker.isOpen(),
   });
-
-  /* ── 选择 / 跟随 ── */
   function setSelected(hex) {
+    const wasFollowing = !!followHex;
     if (hex !== followHex) setFollow(null);
+    if (!hex && wasFollowing && frame.length) actions.fitTargets();
     selectedHex = hex;
     store.set({ selectedHex: hex }, { silent: true });
-    if (!hex) hoverHex = null;
+    actions.preview(null);
     if (hex && !settings.panelOpen) actions.setPanelOpen(true);
-    card.update(frame.find((f) => f.hex === hex)?.plane, { airport: settings.airport, followHex });
-    if (hex) card.reveal();
-    else card.setNearby(frame, settings.airport);
+    const item = frame.find((f) => f.hex === hex);
+    card.update(item?.plane, { airport: settings.airport, followHex });
+    if (item) {
+      card.reveal();
+      // 列表和地图联动时保留机场参照。只有主动跟随才把镜头锁定在航班。
+      handleResize();
+      const p = stage.proj.toPixel(item.lat, item.lon);
+      const { w,h,scale } = stage.resolution;
+      const edge = 24 / scale;
+      if (!followHex && (p.x < edge || p.y < edge || p.x > w-edge || p.y > h-edge)) {
+        actions.fitTargets();
+      }
+    } else card.setNearby(frame, settings.airport, settings.feed.state);
   }
-
   function setFollow(hex) {
     if (hex && hex !== followHex) {
       const target = frame.find((f) => f.hex === hex);
       if (!target) return;
       stage.focusOn(target.lat, target.lon);
-      store.set({ zoomIndex: stage.view.zoomIndex });
+      store.set({ zoomIndex: stage.view.zoomIndex, overview: false });
     }
     followHex = hex;
     store.set({ followHex: hex }, { silent: true });
     card.setFollowVisible(!!hex);
   }
-
   /** 机场和数据源切换时立即清空旧画面。若正在暂停，只接收新场景的第一帧。 */
   function clearFrame() {
     frame = [];
+    fittedObservation = 0;
     pausedFeed = null;
     setSelected(null);
     chrome.setStats(computeStats(frame));
     canvas.style.cursor = '';
   }
-
   // 地景与航班并行加载。先画机场和距离环，慢请求只允许补当前机场的底图。
   async function showMap(ap) {
     const version = ++airportVersion;
@@ -237,7 +237,6 @@ async function boot() {
       if (version === airportVersion) chrome.setMapError();
     }
   }
-
   function selectAirport(ap) {
     if (ap === settings.airport) return;
     store.set({ airportIcao: ap.icao, airport: ap });
@@ -246,46 +245,41 @@ async function boot() {
     pipeline.setAirport();
     chrome.setStatus(statusOf());
   }
-
-  /* ── 状态快照（给界面用） ── */
   function statusOf() {
     const s = store.get();
     return {
       feed: pausedFeed || s.feed,
       visible: coverage(frame, stage.proj, stage.resolution, settings.ringKm).visible,
       count: frame.length,
+      overview: s.overview,
       view: stage.view,
       resolution: stage.resolution,
       fps,
       paused: s.paused,
     };
   }
-
-  /* ── 尺寸 ── */
   function handleResize() {
     const rect = viewport.getBoundingClientRect();
     if (rect.width < 40 || rect.height < 40) return;
     const changed = stage.resize(rect.width, rect.height);
     store.patch('resolution', stage.resolution);
+    if (changed && followHex) {
+      const f = frame.find(item => item.hex === followHex);
+      if (f) stage.focusOn(f.lat, f.lon);
+    }
     if (changed) chrome.setStatus(statusOf());
   }
-
   const ro = new ResizeObserver(() => handleResize());
   ro.observe(viewport);
   window.addEventListener('orientationchange', () => setTimeout(handleResize, 120));
-
-  /* ── 主循环 ── */
   let last = performance.now();
   let lastPaint = last;
   let acc = 0;
-
   function loop(now) {
     requestAnimationFrame(loop);
     const rawDt = now - last;
     last = now;
-
     if (document.hidden) return;
-
     const paused = store.get().paused;
     const targetFps = paused ? PERF.fpsIdle : PERF.fpsActive;
     const interval = 1000 / targetFps;
@@ -294,27 +288,25 @@ async function boot() {
     const step = Math.max(1, Math.min(200, now - lastPaint));
     lastPaint = now;
     acc = Math.max(0, acc - interval) % interval;
-
     const dtSec = Math.min(0.5, step / 1000);
     fps += (1000 / step - fps) * 0.08;
-
     // 暂停时不推进外推 —— 画面必须真的静止，而不是慢慢漂
     if (!paused || !pausedFeed || (!frame.length && settings.feed.count)) {
       frame = pipeline.update(dtSec);
       if (paused) pausedFeed = settings.feed;
+      if (frame.length && settings.overview && fittedObservation !== settings.feed.fetchedAt) {
+        if (!fittedObservation || settings.feed.state === 'snapshot') actions.fitTargets();
+        fittedObservation = settings.feed.fetchedAt;
+      }
     }
-
     // 跟随：把镜头平滑推向目标
     if (followHex && !paused) {
       const item = frame.find((f) => f.hex === followHex);
       if (item) stage.centerOn(item.lat, item.lon, !reducedMotion.matches);
       else setFollow(null); // 目标已消失
     }
-
     const selected = selectedHex ? frame.find((f) => f.hex === selectedHex) : null;
-
     if (!selected && selectedHex) setSelected(null);
-
     stage.render(frame, {
       now,
       dtMs: step,
@@ -324,25 +316,21 @@ async function boot() {
       paused,
       reducedMotion: reducedMotion.matches,
     });
-
     // 信息卡与统计按低频更新，避免每帧改 DOM
     card.update(selected ? selected.plane : null, {
       airport: store.get().airport,
       followHex,
     });
-
     statsAcc += step;
     if (statsAcc >= 500) {
       statsAcc = 0;
       const s = computeStats(frame);
       chrome.setStats(s);
-      if (!selected && settings.panelOpen) card.setNearby(frame, settings.airport);
+      if (!selected && settings.panelOpen) card.setNearby(frame, settings.airport, settings.feed.state);
       store.patch('stats', s);
       chrome.setStatus(statusOf());
     }
   }
-
-  /* ── 生命周期 ── */
   document.addEventListener('visibilitychange', () => {
     pipeline.setVisible(!document.hidden);
     if (!document.hidden) {
@@ -350,17 +338,13 @@ async function boot() {
       acc = 0;
     }
   });
-
   document.addEventListener('fullscreenchange', () => setTimeout(handleResize, 80));
-
   store.subscribe((s, changed) => {
     if (changed.includes('relayUrl')) chrome.syncControls(s);
     if (changed.includes('feed')) chrome.setFeed(s.feed);
   });
-
   chrome.setPanelOpen(!narrow.matches);
   narrow.addEventListener('change', () => actions.setPanelOpen(!narrow.matches));
-  chrome.setCrtEnabled(settings.crt);
   chrome.syncControls(settings);
   chrome.setFeed(settings.feed);
   handleResize();
@@ -369,12 +353,10 @@ async function boot() {
   requestAnimationFrame(loop);
   await pipeline.start();
   chrome.setBoot(pipeline.getMode() === 'down' ? '空域数据不可用 · 界面将持续自动重试' : '雷达就位', 100);
-
   setTimeout(() => {
     chrome.hideBoot();
     booted = true;
   }, 220);
-
   // 验证钩子（真实浏览器 E2E 用；不参与任何业务逻辑，删除后页面照常运行）
   installDevHooks({
     store,

@@ -58,7 +58,6 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
       holdTimer = setTimeout(() => {
         holdTimer = 0;
         longPressed = true;
-        actions.setFollow(null);
         actions.setSelected(null);
       }, HOLD_MS);
     }
@@ -81,7 +80,7 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
         // 拖拽时取消跟随，否则镜头会被拉回去，手感很怪
         if (actions.getFollow()) actions.setFollow(null);
         const { scale } = stage.resolution;
-        stage.panBy(dx / scale, dy / scale);
+        actions.pan(dx / scale, dy / scale);
       }
       return;
     }
@@ -129,10 +128,11 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
     canvas.style.cursor = '';
   });
 
+  canvas.addEventListener('pointerleave', () => actions.preview(null));
+
   // 右键 / 长按 → 取消跟随并取消选中
   canvas.addEventListener('contextmenu', (e) => {
     e.preventDefault();
-    actions.setFollow(null);
     actions.setSelected(null);
   });
 
@@ -149,7 +149,7 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
 
   /* ── 键盘 ── */
   window.addEventListener('keydown', (e) => {
-    if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || isPickerOpen()) return;
+    if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || isPickerOpen() || document.querySelector('dialog[open]')) return;
     const t = e.target;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
     if (e.key === ' ' && (e.repeat || t?.closest('button, summary'))) return;
@@ -173,7 +173,6 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
         actions.screenshot();
         break;
       case 'Escape':
-        actions.setFollow(null);
         actions.setSelected(null);
         break;
       case '+':
@@ -195,7 +194,7 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
         const dx = e.key === 'ArrowLeft' ? step : e.key === 'ArrowRight' ? -step : 0;
         const dy = e.key === 'ArrowUp' ? step : e.key === 'ArrowDown' ? -step : 0;
         actions.setFollow(null);
-        stage.panBy(dx, dy);
+        actions.pan(dx, dy);
         break;
       }
       default:

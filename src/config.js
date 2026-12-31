@@ -240,6 +240,8 @@ export const DEFAULTS = {
   ringKm: VIEW.defaultRing,
   zoomIndex: VIEW.defaultZoomIndex,
   scale: 0, // 0 = 自动
+  pixelMode: false,
+  overview: true,
   crt: true,
   scanlines: true,
   vignette: true,

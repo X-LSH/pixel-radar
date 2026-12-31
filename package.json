@@ -2,7 +2,7 @@
   "name": "pixel-radar",
   "version": "0.1.0",
   "private": true,
-  "description": "一块老式像素雷达屏，显示选定机场周边空域的实时 ADS-B 目标",
+  "description": "在雷达图和航班列表中查看机场周边的 ADS-B 观测，支持经典像素模式",
   "type": "module",
   "license": "MIT",
   "engines": {

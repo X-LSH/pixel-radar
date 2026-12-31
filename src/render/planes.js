@@ -174,16 +174,21 @@ export function cullByDistance(frame, proj, limit) {
 export function coverage(frame, proj, { w, h }, ringKm) {
   let visible = 0;
   let required = VIEW.minKmPerPx;
+  let farthest = 0;
   for (const f of cullByDistance(frame, proj, PERF.hardCutoff)) {
     const p = proj.project(f.lat, f.lon);
     const x = proj.cx + p.x / proj.kmPerPx;
     const y = proj.cy - p.y / proj.kmPerPx;
     if (x >= 0 && x < w && y >= 0 && y < h) visible++;
+    farthest = Math.max(farthest, Math.hypot(p.x, p.y));
     required = Math.max(required, Math.abs(p.x) / Math.max(1, w / 2 - 12),
       Math.abs(p.y) / Math.max(1, h / 2 - 28));
   }
   const half = Math.max(20, Math.min(w, h) / 2 * VIEW.fitFill);
-  const ring = VIEW.rings.find((r) => r >= ringKm && r / half / VIEW.zoomMults[0] >= required)
+  // 总览以内接圆为准，侧边栏或屏幕方向切换后也能看清边缘航班。
+  required = Math.max(required, farthest / half / 0.95);
+  const ring = VIEW.rings.find((r) => r >= ringKm && r >= Math.min(farthest, VIEW.rings.at(-1))
+    && r / half / VIEW.zoomMults[0] >= required)
     ?? VIEW.rings.at(-1);
   const zoomIndex = Math.max(0, VIEW.zoomMults.findLastIndex((m) => ring / half / m >= required));
   return { visible, ringKm: ring, zoomIndex };

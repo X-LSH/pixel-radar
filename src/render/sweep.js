@@ -49,7 +49,7 @@ export function createSweep() {
     return 1 - elapsedMs / SWEEP.pingMs;
   }
 
-  function draw(ctx, cx, cy, radius) {
+  function draw(ctx, cx, cy, radius, modern = false) {
     if (!enabled || radius < 8) return;
 
     const leadAngle = bearingToCanvas(angleDeg);
@@ -68,9 +68,10 @@ export function createSweep() {
       // 亮度集中在扫描前沿附近：把衰减提前到 70% 处并压低峰值。
       // 峰值过高时，46° 的扇形会变成一整片压在底图上的亮区，
       // 反而削弱了「前沿扫过」这个唯一的动态信号。
-      g.addColorStop(0, 'rgba(79,191,79,0)');
-      g.addColorStop(span * 0.7, 'rgba(79,191,79,0.055)');
-      g.addColorStop(span, 'rgba(143,255,160,0.26)');
+      const tint = modern ? '71,247,191' : '79,191,79';
+      g.addColorStop(0, `rgba(${tint},0)`);
+      g.addColorStop(span * 0.7, `rgba(${tint},0.09)`);
+      g.addColorStop(span, modern ? '#43fbc55e' : 'rgba(143,255,160,0.26)');
       // 扇形之外的部分保持透明（虽然被裁剪掉了，但保证渐变定义完整）
       g.addColorStop(Math.min(0.9999, span + 0.0001), 'rgba(79,191,79,0)');
       g.addColorStop(1, 'rgba(79,191,79,0)');
@@ -95,8 +96,9 @@ export function createSweep() {
     // 必须落在半像素上，否则 1px 线会跨两个像素渲染成 2px 半透明，
     // 在整数倍放大后明显发虚。
     ctx.save();
-    ctx.strokeStyle = PAL.sweepCore;
-    ctx.globalAlpha = 0.62;
+    ctx.strokeStyle = modern ? '#6cffcf' : PAL.sweepCore;
+    if (modern) { ctx.shadowBlur = 7; ctx.shadowColor = '#46ffc3'; }
+    ctx.globalAlpha = modern ? 0.92 : 0.62;
     ctx.lineWidth = SWEEP.edgeWidth;
     ctx.beginPath();
     ctx.moveTo(Math.round(cx) + 0.5, Math.round(cy) + 0.5);

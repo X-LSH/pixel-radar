@@ -1,272 +1,196 @@
-/**
- * Pixel Radar · 界面外壳
- * ---------------------------------------------------------------
- * 把 DOM 与状态绑定起来。原则：**这里不做任何业务判断**，
- * 只负责把 store 里的状态画到界面上，以及把用户操作转成 actions 调用。
- * 页面文案统一简体中文；屏内是 ASCII（CRT 字符发生器的能力边界）。
- */
-
+/** 将数据、视图和显示偏好同步到可见控件。 */
 import { validRelayUrl } from '../state/store.js';
 import { POLL, SOURCES, VIEW } from '../config.js';
-import { resText, agoText, group } from '../data/units.js';
+import { group, ftToM, ktToKmh } from '../data/units.js';
 import { compass16 } from '../core/geo.js';
 
 const el = (id) => document.getElementById(id);
+function text(id, value) {
+  const node = el(id);
+  if (node.textContent !== value) node.textContent = value;
+}
+
+/** 顶栏采用简短时间，详情保留精确到秒的观测时刻。 */
+export function ageLabel(ts, now = Date.now()) {
+  if (!ts) return '';
+  const min = Math.floor((now - ts) / 60000);
+  if (min < 1) return '刚刚';
+  if (min < 60) return min + ' 分钟前';
+  if (min < 1440) return Math.floor(min / 60) + ' 小时' + (min % 60 ? ' ' + min % 60 + ' 分' : '') + '前';
+  return Math.floor(min / 1440) + ' 天前';
+}
 
 export function createChrome({ store, actions }) {
-  const refs = {
-    airportBtn: el('airportBtn'),
-    airportIcao: el('airportIcao'),
-    airportIata: el('airportIata'),
-    airportName: el('airportName'),
-    feedChip: el('feedChip'),
-    feedLabel: el('feedLabel'),
-    pauseBtn: el('pauseBtn'),
-    resetBtn: el('resetBtn'),
-    shareBtn: el('shareBtn'),
-    fullBtn: el('fullBtn'),
-    setBtn: el('setBtn'),
-    panel: el('panel'),
-    fitBtn: el('fitBtn'),
-    mapWarning: el('mapWarning'),
-    boot: el('boot'),
-    bootLog: el('bootLog'),
-    bootBar: el('bootBar'),
-    screenBox: el('screenBox'),
-    sbs: {
-      source: el('sbSource'),
-      age: el('sbAge'),
-      count: el('sbCount'),
-      view: el('sbView'),
-      res: el('sbRes'),
-      fps: el('sbFps'),
-      mode: el('sbMode'),
-    },
-    stats: {
-      count: el('stCount'),
-      air: el('stAir'),
-      ground: el('stGround'),
-      top: el('stTop'),
-      fast: el('stFast'),
-      hdg: el('stHdg'),
-    },
-    ringSeg: el('ringSeg'),
-    zoomSeg: el('zoomSeg'),
-    zoomRead: el('zoomRead'),
-    scaleSeg: el('scaleSeg'),
-    resNote: el('resNote'),
-    toggles: el('toggles'),
-    chain: el('chain'),
-    relayInput: el('relayInput'),
-    relaySave: el('relaySave'),
-    relayNote: el('relayNote'),
-  };
+  const refs = { fullBtn: el('fullBtn') };
+  const app = el('app');
+  const settings = el('settings');
+  const data = el('dataDialog');
+  const chip = el('feedChip');
+  const relay = el('relayInput');
+  const onClick = (id, handler) => el(id).addEventListener('click',handler);
+  for (const [id, act] of Object.entries({
+    airportBtn:'openPicker', switchBtn:'openPicker', pauseBtn:'togglePause', fitBtn:'fitTargets', offscreen:'fitTargets',
+    resetBtn:'resetView', shareBtn:'screenshot', fullBtn:'toggleFullscreen', retryBtn:'retry',
+  })) onClick(id, () => actions[act]());
+  for (const id of ['setBtn','mobileList']) onClick(id, () => actions.setPanelOpen(!store.get().panelOpen));
 
-  /* ── 屏角「数据中断」标记 ──
-   * 屏内是 CRT 字符发生器，画不了中文；但这个提示必须一眼看到，
-   * 所以用一层贴在画布上方的 DOM 徽标，跟随画布缩放。 */
-  const downBadge = document.createElement('div');
-  downBadge.className = 'down-badge';
-  downBadge.hidden = true;
-  downBadge.textContent = '数据中断 · 正在自动重试';
-  refs.screenBox.append(downBadge);
+  function show(dialog) {
+    dialog.showModal();
+    dialog.querySelector('.modal-scroll').scrollTop = 0;
+  }
+  onClick('settingsBtn', () => show(settings));
+  onClick('closeSettings', () => settings.close());
+  onClick('closeData', () => data.close());
+  for (const id of ['statsBtn','feedChip','dataBtn']) onClick(id, () => show(data));
+  for (const dialog of [settings,data]) {
+    dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+  }
 
-  /* ── 事件绑定 ── */
-  refs.airportBtn.addEventListener('click', () => actions.openPicker());
-
-  refs.pauseBtn.addEventListener('click', () => actions.togglePause());
-  refs.fitBtn.addEventListener('click', () => actions.fitTargets());
-  refs.resetBtn.addEventListener('click', () => actions.resetView());
-  refs.shareBtn.addEventListener('click', () => actions.screenshot());
-  refs.fullBtn.addEventListener('click', () => actions.toggleFullscreen());
-  refs.setBtn.addEventListener('click', () => {
-    const open = store.get().panelOpen;
-    actions.setPanelOpen(!open);
-  });
-
-  refs.ringSeg.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-ring]');
-    if (btn) actions.setRing(Number(btn.dataset.ring));
-  });
-
-  refs.zoomSeg.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-zoom]');
-    if (btn) actions.zoomBy(Number(btn.dataset.zoom));
-  });
-
-  refs.scaleSeg.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-scale]');
-    if (btn) actions.setScale(Number(btn.dataset.scale));
-  });
-
-  refs.toggles.addEventListener('change', (e) => {
+  for (const [id, key, act] of [['ringSeg','ring','setRing'], ['zoomSeg','zoom','zoomBy'], ['scaleSeg','scale','setScale']]) {
+    onClick(id, (e) => {
+      const btn = e.target.closest('button');
+      if (btn) actions[act](Number(btn.dataset[key]));
+    });
+  }
+  el('toggles').addEventListener('change', (e) => {
     const input = e.target.closest('input[data-tg]');
     if (input) actions.setToggle(input.dataset.tg, input.checked);
   });
-
   function saveRelay() {
-    const url = refs.relayInput.value.trim();
+    const url = relay.value.trim();
     if (!validRelayUrl(url)) {
-      refs.relayInput.setAttribute('aria-invalid', 'true');
-      refs.relayNote.textContent = '请输入有效的 http 或 https 地址，不含账号密码或 # 片段。留空可清除中继。';
-      refs.relayInput.focus();
+      relay.setAttribute('aria-invalid','true');
+      text('relayNote','请使用 HTTP 或 HTTPS 地址，不要包含账号、密码或 # 片段。');
+      relay.focus();
       return;
     }
-    refs.relayInput.removeAttribute('aria-invalid');
+    relay.removeAttribute('aria-invalid');
     actions.saveRelay(url);
-    syncRelay(store.get().relayUrl);
+    text('relayNote', url ? '已保存，正在尝试连接中继。' : '已清除中继，正在读取快照。');
   }
-
-  refs.relaySave.addEventListener('click', saveRelay);
-  refs.relayInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing) {
-      e.preventDefault();
-      saveRelay();
-    }
+  onClick('relaySave',saveRelay);
+  relay.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); saveRelay(); }
   });
-
-  /* ── 渲染 ── */
+  relay.value = store.get().relayUrl;
+  text('relayNote', '清空地址并保存可恢复默认数据源。');
 
   function setAirport(airport) {
-    refs.mapWarning.hidden = true;
-    refs.airportIcao.textContent = airport.icao;
-    refs.airportIata.textContent = airport.iata;
-    refs.airportName.textContent = airport.cn;
-    refs.airportBtn.title = `${airport.cn} · ${airport.en}（${airport.icao}/${airport.iata}）`;
+    el('mapWarning').hidden = true;
+    text('airportIata', airport.iata);
+    text('airportName', airport.cn.endsWith('机场') ? airport.cn : airport.cn + '机场');
+    el('airportBtn').title = `切换机场 · ${airport.en}（${airport.icao}/${airport.iata}）`;
+    el('airportBtn').setAttribute('aria-label',`切换机场，当前为${airport.cn} ${airport.iata}`);
     document.title = `${airport.icao} ${airport.cn} · Pixel Radar`;
   }
 
-  function setMapError() {
-    refs.mapWarning.hidden = false;
+  function setPanelOpen(open) {
+    store.set({ panelOpen: open });
+    app.dataset.panel = open ? 'open' : 'collapsed';
+    for (const id of ['setBtn','mobileList']) el(id).setAttribute('aria-expanded',String(open));
+    el('setBtn').title = open ? '收起航班列表' : '展开航班列表';
+    el('setBtn').setAttribute('aria-label', el('setBtn').title);
   }
 
-  function setBoot(text, pct) {
-    if (refs.boot.hidden) return;
-    if (refs.bootLog.textContent !== text) refs.bootLog.textContent = text;
-    refs.bootBar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  function setBoot(label, pct) {
+    text('bootLog',label);
+    el('bootBar').style.width = pct + '%';
   }
-
   function hideBoot() {
-    if (refs.boot.hidden) return;
-    refs.boot.classList.add('is-out');
-    setTimeout(() => { refs.boot.hidden = true; }, 280);
+    el('boot').classList.add('is-out');
+    setTimeout(() => { el('boot').hidden = true; }, 260);
   }
 
   function setFeed(feed) {
-    const chip = refs.feedChip;
-    chip.className = 'chip';
-    if (feed.state === 'live') chip.classList.add('chip--live');
-    else if (feed.state === 'snapshot') chip.classList.add('chip--snap');
-    else if (feed.state === 'down') chip.classList.add('chip--down');
-    refs.feedLabel.textContent = feed.label;
-
-    chip.title = [
-      `数据源：${feed.sourceId || '—'}`,
-      feed.fetchedAt ? `获取于：${new Date(feed.fetchedAt).toLocaleTimeString('zh-CN')}` : '',
-      feed.lastError ? `最近错误：${feed.lastError}` : '',
-    ].filter(Boolean).join('\n');
-
-    downBadge.hidden = feed.state !== 'down';
-
-    // 侧栏链路
-    const items = refs.chain.querySelectorAll('li');
-    for (const li of items) {
-      const id = li.dataset.src;
-      const hit = (feed.trail || []).find((t) => t.id === id);
-      li.removeAttribute('data-state');
-      const em = li.querySelector('em');
-      if (!hit) continue;
-      if (hit.state === 'active') li.dataset.state = 'active';
-      else if (hit.state === 'fail') li.dataset.state = 'fail';
-      else if (hit.state === 'skip') li.dataset.state = 'skip';
-
-      const probing = feed.state === 'boot' || feed.state === 'down' || feed.lastError;
-      if (hit.state === 'skip') em.textContent = '未配置';
-      else if (hit.state === 'fail') em.textContent = '不可用';
-      else if (hit.state === 'active') em.textContent = probing ? '探测中' : '使用中';
-      else em.textContent = '待探测';
+    for (const li of el('chain').children) {
+      const hit = feed.trail?.find((t) => t.id === li.dataset.src);
+      const state = hit?.state || 'idle';
+      li.dataset.state = state;
+      const trying = feed.state === 'boot' || feed.state === 'down' || feed.lastError;
+      li.querySelector('em').textContent = {
+        active: trying ? '连接中' : '使用中', fail:'暂不可用', skip:'未配置', idle:'备用',
+      }[state];
     }
   }
 
   function setStats(s) {
-    refs.stats.count.textContent = String(s.count);
-    refs.stats.air.textContent = String(s.air);
-    refs.stats.ground.textContent = String(s.ground);
-    refs.stats.top.textContent = s.topAlt == null ? '—' : `${group(s.topAlt)} ft`;
-    refs.stats.fast.textContent = s.fastestKt == null ? '—' : `${group(s.fastestKt)} kt`;
-    refs.stats.hdg.textContent = s.busiestHdg == null ? '—' : `${compass16(s.busiestHdg)} ${s.busiestHdg}\u00b0`;
+    text('stCount',String(s.count));
+    text('stAir',String(s.air));
+    text('stGround',String(s.ground));
+    text('stTop',s.topAlt == null ? '—' : group(ftToM(s.topAlt)) + ' m');
+    text('stFast',s.fastestKt == null ? '—' : group(ktToKmh(s.fastestKt)) + ' km/h');
+    text('stHdg',s.busiestHdg == null ? '—' : `${compass16(s.busiestHdg)} ${s.busiestHdg}°`);
+    text('mobileCount',s.count + ' 架');
   }
 
-  function setStatus(o) {
-    const { feed, view, resolution, fps, paused } = o;
-    refs.sbs.source.textContent = `源 ${feed.sourceId || '—'}`;
-    refs.sbs.age.textContent = feed.fetchedAt ? `更新 ${agoText(feed.fetchedAt)}` : '更新 —';
-    const staleMs = feed.state === 'snapshot' ? SOURCES.snapshotStaleMs : POLL.staleMs;
-    const delayed = !!feed.fetchedAt && Date.now() - feed.fetchedAt > staleMs;
-    refs.sbs.age.classList.toggle('is-delayed', delayed);
-    refs.sbs.age.title = feed.fetchedAt ? new Date(feed.fetchedAt).toLocaleString('zh-CN') : '';
-    refs.sbs.count.textContent = `屏内 ${o.visible} / ${o.count}`;
-    refs.fitBtn.disabled = !o.count;
-    refs.sbs.view.textContent = `${view.ringKm}km · ${(view.kmPerPx * 1000).toFixed(0)} m/px`;
-    refs.sbs.res.textContent = resText(resolution.w, resolution.h, resolution.scale);
-    refs.sbs.fps.textContent = `${Math.round(fps)} fps`;
+  function syncObservation(feed, count, paused) {
+    const { state, fetchedAt } = feed;
+    const down = state === 'down';
+    const loading = state === 'boot';
+    const snapshot = state === 'snapshot';
+    const delayed = !!fetchedAt && Date.now() - fetchedAt > (snapshot ? SOURCES.snapshotStaleMs : POLL.staleMs);
+    const stamp = fetchedAt ? new Date(fetchedAt).toLocaleString('zh-CN', {hour12:false}) : '';
+    const source = feed.sourceId?.split(' · ')[0] || 'ADS-B';
+    chip.dataset.feed = state;
+    chip.classList.toggle('is-delayed',delayed);
+    text('feedLabel',snapshot ? '快照' : down ? '暂无数据' : loading ? '连接中' : '实时');
+    text('sbAge',ageLabel(fetchedAt));
+    chip.title = stamp ? `${source} · 观测于 ${stamp}，点击查看详情` : '查看数据来源';
+    text('sbSource','数据来源 ' + source);
+    text('observedAt',stamp ? '观测时间（本地）' + stamp : '暂无观测时间');
+    text('feedExplanation', snapshot ? `当前显示 ${source} 的定时快照。飞机位置以采集时刻为准，新快照到达后更新。`
+      : down ? '当前数据源没有返回可用的位置，系统将自动重试。'
+        : loading ? '正在按顺序连接可用的数据源。' : `正在通过 ${source} 获取航班数据，前台约每 5 秒检查一次。`);
+    el('sbMode').hidden = !paused && !(down && count);
+    text('sbMode',paused ? '已暂停' : down ? '更新中断，保留上次观测' : '');
+    const noData = !count && (down || loading);
+    el('noData').hidden = !noData;
+    if (noData) {
+      text('emptyTitle',loading ? '正在查找附近航班' : '暂时没有可用的航班数据');
+      text('emptyText',loading ? '正在连接数据源…' : '数据可能延迟或缺少覆盖，正在自动重试。');
+      el('retryBtn').disabled = loading;
+    }
+  }
 
-    refs.sbs.mode.hidden = !paused && feed.state !== 'down';
-    if (paused) refs.sbs.mode.textContent = '已暂停';
-    else if (feed.state === 'down') refs.sbs.mode.textContent = '数据中断 · 上游不可用，自动重试中';
-    else refs.sbs.mode.textContent = '';
-
-    refs.zoomRead.textContent = `${view.zoomMult.toFixed(view.zoomMult < 1 ? 2 : 1)}×`;
-    refs.resNote.textContent = `逻辑分辨率 ${resolution.w}×${resolution.h} · ${resolution.scale}× 放大`;
-
-    refs.pauseBtn.setAttribute('aria-label', paused ? '继续' : '暂停');
-    const [out, zoomIn] = refs.zoomSeg.querySelectorAll('button');
+  function setStatus({feed, view, resolution, fps, paused, visible, count, overview}) {
+    syncObservation(feed,count,paused);
+    text('sbCount',`屏内 ${visible} / ${count}`);
+    el('fitBtn').disabled = !count;
+    el('offscreen').hidden = !count || visible > 0;
+    el('fitBtn').setAttribute('aria-pressed',String(overview));
+    const radius = store.get().pixelMode ? view.ringKm : +(view.ringKm / view.zoomMult).toFixed(1);
+    text('sbView',`${radius}km · ${(view.kmPerPx / resolution.scale * 1000).toFixed(0)} m/px`);
+    text('sbRes',`${resolution.w * resolution.scale}×${resolution.h * resolution.scale}`);
+    text('sbFps',Math.round(fps) + ' fps');
+    text('zoomRead',String(view.zoomMult) + '×');
+    text('resNote',`逻辑分辨率 ${resolution.w}×${resolution.h} · ${resolution.scale}× 放大`);
+    el('pauseBtn').setAttribute('aria-pressed',String(paused));
+    el('pauseBtn').setAttribute('aria-label',paused ? '继续' : '暂停');
+    text('pauseText',paused ? '继续' : '暂停');
+    const [zoomIn,out] = el('zoomSeg').children;
     out.disabled = view.zoomIndex === 0;
     zoomIn.disabled = view.zoomIndex === VIEW.zoomMults.length - 1;
-    refs.pauseBtn.setAttribute('aria-pressed', paused ? 'true' : 'false');
+    for (const btn of el('ringSeg').children) {
+      const checked = !overview && view.zoomIndex === VIEW.defaultZoomIndex && Number(btn.dataset.ring) === view.ringKm;
+      btn.classList.toggle('is-on',checked);
+      btn.setAttribute('aria-pressed',String(checked));
+    }
   }
 
-  /** 把设置回填到控件（启动时与恢复默认时调用） */
   function syncControls(s) {
-    for (const btn of refs.ringSeg.querySelectorAll('button')) {
-      const checked = Number(btn.dataset.ring) === s.ringKm;
-      btn.classList.toggle('is-on', checked);
-      btn.setAttribute('aria-pressed', String(checked));
-    }
-    for (const btn of refs.scaleSeg.querySelectorAll('button')) {
+    app.dataset.crt = s.crt ? 'on' : 'off';
+    app.dataset.classic = String(s.pixelMode);
+    el('classicOptions').hidden = !s.pixelMode;
+    for (const btn of el('scaleSeg').children) {
       const checked = Number(btn.dataset.scale) === s.scale;
-      btn.classList.toggle('is-on', checked);
-      btn.setAttribute('aria-pressed', String(checked));
+      btn.classList.toggle('is-on',checked);
+      btn.setAttribute('aria-pressed',String(checked));
     }
-    for (const input of refs.toggles.querySelectorAll('input[data-tg]')) {
+    for (const input of el('toggles').querySelectorAll('input')) {
       input.checked = !!s[input.dataset.tg];
+      input.disabled = !s.crt && ['scanlines','vignette','noise'].includes(input.dataset.tg);
     }
   }
-
-  function syncRelay(url) {
-    refs.relayInput.value = url;
-    refs.relayNote.textContent = url
-      ? '已保存，将优先使用该中继。'
-      : '留空则使用静态快照；快照不可用时报「数据中断」并自动重试，绝不造数。';
-  }
-
-  syncRelay(store.get().relayUrl);
-
-  function setPanelOpen(open) {
-    store.set({ panelOpen: open });
-    document.getElementById('app').dataset.panel = open ? 'open' : 'collapsed';
-    refs.setBtn.setAttribute('aria-expanded', String(open));
-    refs.setBtn.title = open ? '收起控制面板' : '展开控制面板';
-    refs.setBtn.setAttribute('aria-label', refs.setBtn.title);
-  }
-
-  function setCrtEnabled(on) {
-    document.getElementById('app').dataset.crt = on ? 'on' : 'off';
-  }
-
-  return {
-    refs,
-    setAirport, setMapError, setBoot, hideBoot, setFeed, setStats, setStatus,
-    syncControls, setPanelOpen, setCrtEnabled,
-  };
+  return {refs, setAirport, setMapError: () => { el('mapWarning').hidden = false; },
+    setBoot, hideBoot, setFeed, setStats, setStatus, syncControls, setPanelOpen};
 }

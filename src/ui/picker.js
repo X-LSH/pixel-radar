@@ -137,11 +137,11 @@ export function createPicker({ current, onPick }) {
     <div class="picker__box">
       <div class="picker__head">
         <input class="picker__input" type="search" aria-label="搜索机场" spellcheck="false" autocomplete="off"
-               placeholder="搜索 ICAO / IATA / 城市名，例如 ZBAA、PEK、东京">
+               placeholder="搜索机场、城市或代码">
         <button class="icon-btn picker__close" type="button" aria-label="关闭机场选择器">×</button>
       </div>
       <div class="picker__hint"></div>
-      <div class="picker__list"></div>
+      <div class="picker__list scroll"></div>
     </div>`;
   document.body.append(root);
 
@@ -206,11 +206,14 @@ export function createPicker({ current, onPick }) {
         const isReco = ap.icao === recommended.icao && !query.trim();
         const code = document.createElement('span');
         code.className = 'picker__code';
-        code.innerHTML = `<b>${ap.icao}</b> <s>${ap.iata}</s>`;
+        code.innerHTML = `<b>${ap.icao}</b> <span>${ap.iata}</span>`;
 
         const nm = document.createElement('span');
         nm.className = 'picker__nm';
-        nm.textContent = isReco ? `${ap.cn} · 当前时段推荐` : `${ap.cn} · ${ap.en}`;
+        nm.textContent = ap.cn;
+        const caption = document.createElement('small');
+        caption.textContent = isReco ? '按机场当地时间推荐' : ap.en;
+        nm.append(caption);
 
         const tz = document.createElement('span');
         tz.className = 'picker__tz';

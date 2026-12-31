@@ -14,6 +14,7 @@
 import { RES, VIEW, PAL, PERF, CLAMP } from '../config.js';
 import { Projection } from '../core/geo.js';
 import { drawBasemap, drawRingLabel } from './basemap.js';
+import { createScope } from './scope.js';
 import { createSweep } from './sweep.js';
 import { drawTrails } from './trails.js';
 import { drawPlanes, pickAt, cullByDistance } from './planes.js';
@@ -42,6 +43,7 @@ export function createStage({ canvas, settings }) {
   const proj = new Projection(0, 0);
   const sprites = createSpriteLibrary();
   const sweep = createSweep();
+  const scope = createScope();
 
   /** 逻辑分辨率 */
   let W = 480;
@@ -67,11 +69,8 @@ export function createStage({ canvas, settings }) {
   let bmap = null;
   let crt = createCrtLayer(W, H);
 
-  /* ------------------------------------------------------------
-   * 分辨率
-   * ------------------------------------------------------------ */
   function computeScale(cssW, cssH) {
-    if (settings.scale) return settings.scale;
+    if (settings.pixelMode && settings.scale) return settings.scale;
     const raw = Math.min(cssW / RES.refW, cssH / RES.refH);
     return CLAMP(Math.round(raw), RES.minScale, RES.maxScale);
   }
@@ -88,14 +87,18 @@ export function createStage({ canvas, settings }) {
       h = Math.ceil(cssH / s);
     }
 
-    const changed = w !== W || h !== H || s !== scale || canvas.width !== w || canvas.height !== h;
+    // 清晰模式按设备密度绘制。两种模式共用逻辑投影与命中区域。
+    const ratio = settings.pixelMode ? 1 : s * Math.min(2, window.devicePixelRatio || 1);
+    const width = Math.round(w * ratio);
+    const height = Math.round(h * ratio);
+    const changed = w !== W || h !== H || s !== scale || canvas.width !== width || canvas.height !== height;
     if (!changed) return false;
 
     W = w;
     H = h;
     scale = s;
-    canvas.width = W;
-    canvas.height = H;
+    canvas.width = width;
+    canvas.height = height;
     // 用 ceil 保证 canvas 至少覆盖视口，多出的不到 1 个像素由父容器裁掉
     canvas.style.width = `${W * scale}px`;
     canvas.style.height = `${H * scale}px`;
@@ -107,9 +110,6 @@ export function createStage({ canvas, settings }) {
     return true;
   }
 
-  /* ------------------------------------------------------------
-   * 视口
-   * ------------------------------------------------------------ */
   function baseKmPerPx() {
     const shortSide = Math.min(W, H);
     return ringKm / Math.max(20, (shortSide / 2) * VIEW.fitFill);
@@ -176,11 +176,9 @@ export function createStage({ canvas, settings }) {
     applyView();
   }
 
-  /* ------------------------------------------------------------
-   * 底图缓存
-   * ------------------------------------------------------------ */
   function invalidateBasemap() {
     bmap = null;
+    scope.invalidate();
   }
 
   function ensureBasemap() {
@@ -212,9 +210,6 @@ export function createStage({ canvas, settings }) {
     bmap = { cv, w: bw, h: bh, anchorX, anchorY, kmPerPx, margin: M };
   }
 
-  /* ------------------------------------------------------------
-   * 渲染
-   * ------------------------------------------------------------ */
 
   /**
    * @param {Array} frame tracker 输出
@@ -222,17 +217,18 @@ export function createStage({ canvas, settings }) {
    */
   function render(frame, o = {}) {
     if (!airport) return;
+    sweep.setEnabled(settings.sweepOn && !o.reducedMotion);
+    if (!o.paused) sweep.update(o.dtMs || 0);
+    if (!settings.pixelMode) {
+      const list = cullByDistance(frame, proj, PERF.hardCutoff);
+      scope.draw(ctx, list, { w: W * scale, h: H * scale, scale, proj, airport, shapes, settings, sweep, ...o });
+      return;
+    }
     ensureBasemap();
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = false;
 
-    /**
-     * 目标数冲破硬护栏时按距机场由近及远截断 —— 让 config.js 里
-     * `PERF.hardCutoff` 的承诺成为现实。未超限时返回原数组，零开销。
-     * 注意：HUD 与统计仍用**完整** frame，被剔除的只是「画不出来」，
-     * 不是「不存在」—— 绝不能把真实架数藏起来。
-     */
     const list = cullByDistance(frame, proj, PERF.hardCutoff);
 
     /* 1) 底图 */
@@ -255,8 +251,6 @@ export function createStage({ canvas, settings }) {
     });
 
     /* 3) 雷达扫描（中心在天线，即机场位置） */
-    sweep.setEnabled(settings.sweepOn);
-    if (!o.paused) sweep.update(o.dtMs || 0);
     const radius = Math.hypot(
       Math.max(anchorX, W - anchorX),
       Math.max(anchorY, H - anchorY),
@@ -309,9 +303,6 @@ export function createStage({ canvas, settings }) {
     });
   }
 
-  /* ------------------------------------------------------------
-   * 对外
-   * ------------------------------------------------------------ */
   function setAirport(nextAirport, nextShapes, nextClipDeg) {
     if (airport !== nextAirport) panKm = { x: 0, y: 0 };
     airport = nextAirport;
@@ -323,6 +314,11 @@ export function createStage({ canvas, settings }) {
   }
 
   function pick(px, py, frame, radius) {
+    if (!settings.pixelMode) {
+      const tag = scope.pickLabel(px * scale, py * scale);
+      if (tag) return frame.find(item => item.hex === tag);
+      radius = Math.min(radius, 21 / scale);
+    }
     return pickAt(cullByDistance(frame, proj, PERF.hardCutoff), proj, px, py, radius);
   }
 
@@ -357,6 +353,7 @@ export function createStage({ canvas, settings }) {
     const extent = Math.hypot(W / 2, H / 2) * baseKmPerPx();
     const index = VIEW.zoomMults.findIndex((m) => extent / m <= margin);
     if (index > zoomIndex) zoomTo(index);
+    else if (index === -1) zoomTo(VIEW.zoomMults.length - 1);
     centerOn(lat, lon, false);
   }
 

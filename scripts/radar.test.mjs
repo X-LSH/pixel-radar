@@ -13,6 +13,8 @@ import { fetchJson, snapshotSource } from '../src/data/sources.js';
 import { computeStats, coverage } from '../src/render/planes.js';
 import { createStore, validRelayUrl } from '../src/state/store.js';
 import { Tracker } from '../src/state/tracker.js';
+import { flightRows } from '../src/ui/flights.js';
+import { ageLabel } from '../src/ui/chrome.js';
 
 const ac = [{ hex: 'abc123', lat: 40, lon: 116, track: 359, gs: 400, t: 'B38M' }];
 const payload = (patch) => ({ icao: 'ZBAA', fetchedAt: Date.now(), ac, ...patch });
@@ -303,4 +305,33 @@ test('采集器跳过无位置记录、降级到 OpenSky，裸 --watch 会排期
   assert.equal(data.fetchedAt, 1750000000000);
   assert.equal((await read('index')).airports[0].fetchedAt, data.fetchedAt);
   assert.equal((await readdir(dir)).length, 2);
+});
+
+test('附近列表按实距排序，能同时按中文航司、呼号、注册号、机型和空地状态筛选', () => {
+  const airport = AIRPORT_BY_ICAO.ZBAA;
+  const flights = [
+    { hex:'ff1001', callsign:'CCA916', registration:'B-6013', typeCode:'A320', onGround:false },
+    { hex:'ff1002', callsign:null, registration:'N100ZZ', onGround:true },
+    { hex:'ff1003', callsign:'CES9101', onGround:false },
+  ].map((plane, i) => ({ plane, lat: airport.lat + (3-i)*0.1, lon: airport.lon }));
+  const rows = (query, opts = {}) => flightRows(flights, airport, {query,...opts}).map(r => r.plane.hex);
+  assert.deepEqual(rows(''), ['ff1003', 'ff1002', 'ff1001']);
+  assert.deepEqual(rows(' ', {reverse:true}), ['ff1001', 'ff1002', 'ff1003']);
+  assert.deepEqual(rows('东方'), ['ff1003']);
+  for (const q of ['Cca 916','b6013','a320','ff1001']) assert.deepEqual(rows(q), ['ff1001']);
+  assert.deepEqual(rows('n100', {filter:'ground'}), ['ff1002']);
+  assert.deepEqual(rows('n100', {filter:'air'}), []);
+  assert.deepEqual(rows('', {filter:'air'}), ['ff1003', 'ff1001']);
+  assert.deepEqual(rows('没有此航班'), []);
+  assert.equal(flights[0].plane.hex,'ff1001');
+});
+
+test('观测时间覆盖缺失、刚刚、跨小时与跨日', () => {
+  const at = 1_780_000_000_000;
+  assert.equal(ageLabel(0,at),'');
+  assert.equal(ageLabel(at,at+59000),'刚刚');
+  assert.equal(ageLabel(at,at+60000),'1 分钟前');
+  assert.equal(ageLabel(at,at+3600000),'1 小时前');
+  assert.equal(ageLabel(at,at+3999999),'1 小时 6 分前');
+  assert.equal(ageLabel(at,at+86400000),'1 天前');
 });

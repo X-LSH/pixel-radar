@@ -26,7 +26,7 @@ const GRID_MIN_PX = 20;
 const GRID_MAX_PX = 64;
 
 /** 投影一条扁平 [lon,lat,...] 折线到像素路径 */
-function tracePath(ctx, flat, proj) {
+export function tracePath(ctx, flat, proj) {
   const n = flat.length / 2;
   if (n < 2) return false;
   let started = false;

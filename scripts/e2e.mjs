@@ -246,10 +246,10 @@ async function main() {
     toggles: document.querySelectorAll('.tg').length,
     rings: document.querySelectorAll('#ringSeg button').length,
     chain: document.querySelectorAll('#chain li').length,
-    stats: document.querySelectorAll('.stat').length,
+    stats: document.querySelectorAll('.stat, #filter b').length,
   })`);
   check('关键 DOM 齐备',
-    domCounts.canvas >= 1 && domCounts.toggles === 7 && domCounts.rings === 4 && domCounts.chain === 4 && domCounts.stats === 6,
+    domCounts.canvas >= 1 && domCounts.toggles === 8 && domCounts.rings === 4 && domCounts.chain === 4 && domCounts.stats === 6,
     JSON.stringify(domCounts));
 
   const s0 = await evaluate('JSON.stringify(window.__PIXEL_RADAR__.snapshot())').then(JSON.parse);
@@ -310,6 +310,14 @@ async function main() {
     `litRatio=${(colorStat.litRatio * 100).toFixed(2)}%`);
 
   await shot('01-boot');
+  const initial = await evaluate(`({
+    rows: document.querySelectorAll('#nearby button').length,
+    range: document.querySelector('#fitBtn').getAttribute('aria-pressed'),
+    age: document.querySelector('#sbAge').textContent,
+    count: document.querySelector('#sbCount').textContent,
+  })`);
+  check('打开即总览，并列出所有航班与观测时间', initial.rows === s0.count && initial.range === 'true'
+    && !!initial.age && initial.count === `屏内 ${s0.count} / ${s0.count}`, JSON.stringify(initial));
 
   /* ── 2b. 雷达扫描必须真的在转 ──
    * 这条断言是补的：第一版 `sweep.update()` 根本没被调用，扫描线永远停在
@@ -416,6 +424,33 @@ async function main() {
   check('附近航班可定位到目标', await evaluate('!!window.__PIXEL_RADAR__.store.get().selectedHex'));
   await clickControl('#clearTarget');
 
+  const roster = () => evaluate('Array.from(document.querySelectorAll("#nearby .flight"), row => row.dataset.hex)');
+  const nearest = await roster();
+  await clickControl('#sortBtn');
+  const far = await roster();
+  check('反向排序后距离最远的航班排在首位', far[0] === nearest.at(-1));
+  await clickControl('#sortBtn');
+  await clickControl('#filter button[data-filter="air"]');
+  const countAir = await evaluate('Number(document.getElementById("stAir").textContent)');
+  check('空中筛选与统计一致', (await roster()).length === countAir);
+  await clickControl('#filter button[data-filter="ground"]');
+  check('地面筛选与统计一致', (await roster()).length === nearest.length - countAir);
+  await clickControl('#filter button[data-filter="all"]');
+  await clickControl('#flightSearch');
+  await send('Input.insertText', {text:'不存在的航班'});
+  check('搜索无结果时可清除筛选', await evaluate('!document.getElementById("noResult").hidden') && !(await roster()).length);
+  await clickControl('#clearFilters');
+  const searchTerm = await evaluate('document.querySelector("#nearby .flight b").textContent');
+  await send('Input.insertText', {text:searchTerm.toLowerCase()});
+  check('搜索结果包含目标航班', (await roster())[0] === nearest[0]);
+  await key('Enter','Enter',13);
+  check('回车查看详情且保留总览', await evaluate('document.getElementById("cCallsign").textContent') === searchTerm
+    && await evaluate('window.__PIXEL_RADAR__.store.get().overview'));
+  await clickControl('#clearTarget');
+  check('返回列表保留搜索词', await evaluate('document.getElementById("flightSearch").value') === searchTerm.toLowerCase());
+  await clickControl('#setBtn');
+  check('桌面版可收起列表', await evaluate('!document.getElementById("panel").offsetWidth'));
+  await clickControl('#setBtn');
   /* ── 5. 控件：距离环 ── */
   await click(...(await evaluate(`(() => {
     const r = document.querySelector('#ringSeg button[data-ring="5"]').getBoundingClientRect();
@@ -428,6 +463,11 @@ async function main() {
   check('距离环切换到 5km', ring.store === 5 && ring.active === '5', JSON.stringify(ring));
 
   /* ── 6. 像素粒度 ── */
+  await clickControl('#settingsBtn');
+  await key('r','KeyR',82);
+  check('打开设置，快捷键不会误触发', await evaluate('document.getElementById("settings").open && document.getElementById("ringSeg").querySelector(".is-on").dataset.ring === "5"'));
+  await shot('04-settings');
+  await clickControl('.tg input[data-tg="pixelMode"]');
   await click(...(await evaluate(`(() => {
     const r = document.querySelector('#scaleSeg button[data-scale="5"]').getBoundingClientRect();
     return [r.left + r.width/2, r.top + r.height/2];
@@ -455,11 +495,19 @@ async function main() {
   await evaluate('window.__PIXEL_RADAR__.setScale(0)');
   await sleep(400);
 
+  await clickControl('.tg input[data-tg="pixelMode"]');
+  await key('Escape','Escape',27);
+  check('设置关闭后恢复清晰视图', await evaluate('!document.querySelector("dialog[open]") && !window.__PIXEL_RADAR__.store.get().pixelMode'));
+  await clickControl('#feedChip');
+  check('数据说明标明采集时间与快照性质', await evaluate('document.querySelector("#dataDialog").open && !!document.querySelector("#observedAt").textContent && !!document.querySelector("#feedExplanation").textContent'));
+  await shot('04-source');
+  await clickControl('#closeData');
   /* ── 8. 机场切换往返 ── */
   await click(...(await evaluate(`(() => {
     const r = document.getElementById('airportBtn').getBoundingClientRect();
     return [r.left + r.width/2, r.top + r.height/2];
   })()`)));
+  await shot('04-airports');
   const optionCount = await evaluate('document.querySelectorAll(".picker__item").length');
   check('推荐不重复列出，机场列表共 30 项', optionCount === 30, String(optionCount));
   const pickerOpen = await evaluate('!document.querySelector(".picker").hidden');
@@ -505,6 +553,7 @@ async function main() {
     && ringConsistency.statusBar.startsWith(`${ringConsistency.store}km`),
     JSON.stringify(ringConsistency));
 
+  check('换机场后搜索条件已清空', await evaluate('document.querySelector("#flightSearch").value === ""'));
   await shot('05-kjfk');
 
   /* ── 9. 响应式 ── */
@@ -519,18 +568,22 @@ async function main() {
   check('移动端无横向溢出', mobile.sw <= mobile.iw + 1, `scrollWidth=${mobile.sw} innerWidth=${mobile.iw}`);
   check('移动端分辨率自适应', mobile.res.w > 0 && mobile.res.w < 300, JSON.stringify(mobile.res));
   check('手机初始折叠与内部状态一致', !mobile.panelVisible && await evaluate('!window.__PIXEL_RADAR__.store.get().panelOpen'));
+  await clickControl('#fitBtn');
   await shot('06-mobile');
-  await clickControl('#setBtn');
+  await clickControl('#mobileList');
   check('第一次点击即可展开控制面板', await evaluate('document.getElementById("panel").clientHeight > 0'));
+  check('展开列表时隐藏浮动控件', await evaluate('document.getElementById("fitBtn").offsetWidth === 0 && document.getElementById("flightSearch").offsetWidth > 0'));
+  await shot('06-mobile-list');
   await clickControl('#nearby button');
   check('手机详情与雷达同时可见', await evaluate(`(() => {
     const view = document.getElementById('viewport').getBoundingClientRect();
     const card = document.getElementById('cCallsign').getBoundingClientRect();
     return view.top > 0 && view.height > 150 && card.top >= view.bottom && card.bottom < innerHeight;
   })()`));
+  check('手机航班详情显示所选呼号', await evaluate('document.getElementById("mobileCount").hidden && document.getElementById("mobileTitle").textContent.includes(document.getElementById("cCallsign").textContent)'));
   await shot('07-mobile-card');
   await clickControl('#clearTarget');
-  await clickControl('#setBtn');
+  await clickControl('#mobileList');
   await clickControl('#pauseBtn');
   await clickControl('#airportBtn');
   await send('Input.insertText', { text: 'ZBAA' });
@@ -545,11 +598,20 @@ async function main() {
   await clickControl('#pauseBtn');
   await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
   await sleep(600);
-  check('320px 宽度无工具栏溢出', await evaluate(`['.topbar','.statusbar'].every((s) => {
+  check('320px 宽度无工具栏溢出', await evaluate(`['.topbar','.ranges','#mobileList'].every((s) => {
     const el = document.querySelector(s);
     return el.scrollWidth <= el.clientWidth;
   })`));
+  await clickControl('#fitBtn');
   await shot('08-narrow');
+  await clickControl('#mobileList');
+  await shot('08-narrow-list');
+  check('最窄屏列表可搜索且未溢出', await evaluate(`(() => {
+    const search = document.getElementById('flightSearch').getBoundingClientRect();
+    const panel = document.getElementById('panel');
+    return search.width > 90 && panel.scrollWidth <= panel.clientWidth;
+  })()`));
+  await clickControl('#mobileList');
 
   /* ── 10. 导出手机画面并核对下载文件，避免沿用上一次的产物 ── */
   const downloadPath = await mkdtemp(resolve(SHOTS, 'export-'));
@@ -569,6 +631,12 @@ async function main() {
   await send('Emulation.setDeviceMetricsOverride', { width: 1512, height: 950, deviceScaleFactor: 1, mobile: false });
   await sleep(700);
 
+  await send('Emulation.setEmulatedMedia', {features:[{name:'prefers-reduced-motion',value:'reduce'}]});
+  await sleep(400);
+  const reducedAngle = await evaluate('window.__PIXEL_RADAR__.stage.sweep.getAngle()');
+  await sleep(350);
+  check('减少动效偏好停止雷达扫线', await evaluate('window.__PIXEL_RADAR__.stage.sweep.getAngle()') === reducedAngle);
+  await send('Emulation.setEmulatedMedia', {features:[]});
   /* ── 11. 控制台零报错 ── */
   check('无未捕获异常', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | ') || '0 条');
   check('无控制台错误', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | ') || '0 条');

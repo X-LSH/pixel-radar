@@ -15,7 +15,7 @@ import { AIRPORT_BY_ICAO } from '../data/airports.js';
 /** 只持久化这些键，其余属于会话态 */
 const PERSISTED = [
   'airportIcao', 'ringKm', 'zoomIndex', 'scale',
-  'crt', 'scanlines', 'vignette', 'noise', 'sweepOn', 'trailsOn', 'labelsOn',
+  'pixelMode', 'overview', 'crt', 'scanlines', 'vignette', 'noise', 'sweepOn', 'trailsOn', 'labelsOn',
   'relayUrl',
 ];
 const PERSISTED_SET = new Set(PERSISTED);

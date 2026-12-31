@@ -11,11 +11,12 @@
  */
 
 import { PERF } from '../config.js';
-import { PHASE_LABEL, altText, vsText, vsArrow } from '../data/phases.js';
+import { PHASE_LABEL } from '../data/phases.js';
 import { airlineOf, flightNumberOf } from '../data/normalize.js';
 import { resolveCountry, countryLabel } from '../data/countries.js';
 import { distKm } from '../core/geo.js';
-import { agoText, group } from '../data/units.js';
+import { createFlights } from './flights.js';
+import { agoText, group, ftToM, ktToKmh } from '../data/units.js';
 
 const el = (id) => document.getElementById(id);
 
@@ -26,58 +27,24 @@ export function createInfoCard({ actions }) {
   const cPhase = el('cPhase');
   const cAirline = el('cAirline');
   const cFields = el('cFields');
-  const cBarFill = el('cBarFill');
   const cSource = el('cSource');
   const cAge = el('cAge');
   const unfollowBtn = el('unfollowBtn');
 
-  const title = el('cardTitle');
   const clear = el('clearTarget');
-  const nearby = el('nearby');
-  const hint = el('cardHint');
-  const block = cardBody.closest('.block');
+  const flights = createFlights(actions);
   let lastRender = 0;
   let lastPlane = null;
-  let nearbyFrame = null;
 
-  clear.addEventListener('click', () => actions.setSelected(null));
-  unfollowBtn.addEventListener('click', () => actions.toggleFollow());
-  nearby.addEventListener('click', (e) => {
-    const btn = e.target.closest('button');
-    if (btn) actions.focusTarget(btn.dataset.hex);
+  clear.addEventListener('click', (e) => {
+    const prior = lastPlane?.hex;
+    actions.setSelected(null);
+    if (e.detail === 0 && prior) flights.restore(prior);
   });
+  unfollowBtn.addEventListener('click', () => actions.toggleFollow());
 
-  /** 小屏下目标面板只有半屏高，展开后优先露出所选航班。 */
   function reveal() {
-    const panel = el('panel');
-    const top = block.getBoundingClientRect().top - panel.getBoundingClientRect().top;
-    if (top < 0 || top + block.offsetHeight > panel.clientHeight) panel.scrollTop += top;
-  }
-
-  function setNearby(frame, airport) {
-    if (frame === nearbyFrame) return;
-    nearbyFrame = frame;
-    title.textContent = frame.length ? '附近航班' : '目标信息';
-    hint.textContent = frame.length ? '选择航班定位 · 双击飞机跟随' : '暂无目标，可切换机场查看其他空域';
-    const rows = frame.map(({ plane, lat, lon }) => ({
-      plane, km: distKm(airport.lat, airport.lon, lat, lon),
-    })).sort((a, b) => a.km - b.km).slice(0, 3);
-    // 复用按钮，实时更新距离时保留键盘焦点。
-    while (nearby.childElementCount > rows.length) nearby.lastElementChild.remove();
-    rows.forEach(({ plane, km }, i) => {
-      let btn = nearby.children[i];
-      if (!btn) {
-        btn = document.createElement('button');
-        btn.type = 'button';
-        btn.innerHTML = '<b></b><span></span><span></span>';
-        nearby.append(btn);
-      }
-      btn.dataset.hex = plane.hex;
-      btn.dataset.phase = plane.phase;
-      btn.children[0].textContent = plane.callsign || plane.hex.toUpperCase();
-      btn.children[1].textContent = PHASE_LABEL[plane.phase];
-      btn.children[2].textContent = `${km.toFixed(1)} km`;
-    });
+    cardBody.scrollTop = 0;
   }
 
   const TYPE_CLASS_CN = {
@@ -86,20 +53,20 @@ export function createInfoCard({ actions }) {
 
   /** 行定义：k 为标签，get 取值，cls/vs 决定强调色 */
   const ROWS = [
-    { k: '航班号', get: (p) => flightNumberOf(p.callsign) || '—' },
-    { k: 'ICAO24', get: (p) => p.hex.toUpperCase() },
+    { k: '距机场', get: (p, ap) => ap ? `${distKm(ap.lat, ap.lon, p.lat, p.lon).toFixed(1)} km` : '—' },
+    { k: '航向', get: (p) => p.has?.track ? `${Math.round(p.trackDeg) % 360}°` : '—' },
+    { k: '飞行高度', get: (p) => p.onGround ? '地面' : p.altFt == null ? '—' : `${p.altIsGeom ? '≈ ' : ''}${group(ftToM(p.altFt))} m` },
+    { k: '地速', get: (p) => p.gsKt == null ? '—' : `${group(ktToKmh(p.gsKt))} km/h` },
+    { k: '航班呼号', get: (p) => flightNumberOf(p.callsign) || p.callsign || '—' },
+    { k: '飞机地址 (ICAO24)', get: (p) => p.hex.toUpperCase() },
     { k: '注册号', get: (p) => p.registration || '—' },
     { k: '机型', get: (p) => (p.typeCode ? `${p.typeCode}（${TYPE_CLASS_CN[p.typeClass] || '未识别'}）` : '—') },
     { k: '国家', get: (p) => {
       const c = resolveCountry(p);
       return c.name ? countryLabel(c.name) : '—';
     } },
-    { k: '高度', cls: 'accent', get: (p) => altText(p.altFt, p.altIsGeom) },
-    { k: '地速', cls: 'accent', get: (p) => (p.gsKt == null ? '—' : `${group(p.gsKt)} kt`) },
-    { k: '航向', get: (p) => (p.has && p.has.track ? `${Math.round(p.trackDeg) % 360}\u00b0` : '—') },
-    { k: '垂直速度', vs: true, get: (p) => (p.has && p.has.vs ? `${vsArrow(p.vsFpm)} ${vsText(p.vsFpm)}`.trim() : '—') },
-    { k: '经纬度', get: (p) => `${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}`, small: true },
-    { k: '距机场', get: (p, airport) => (airport ? `${distKm(airport.lat, airport.lon, p.lat, p.lon).toFixed(1)} km` : '—') },
+    { k: '垂直速度', get: (p) => p.has?.vs ? `${(ftToM(p.vsFpm) / 60).toFixed(1)} m/s` : '—' },
+    { k: '经纬度', get: (p) => `${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}` },
   ];
 
   function renderEmpty() {
@@ -107,7 +74,8 @@ export function createInfoCard({ actions }) {
     cardBody.hidden = true;
     unfollowBtn.hidden = true;
     clear.hidden = true;
-    nearbyFrame = null;
+    el('mobileTitle').textContent = '附近航班';
+    el('mobileCount').hidden = false;
   }
 
   function buildRows(plane, airport) {
@@ -116,20 +84,14 @@ export function createInfoCard({ actions }) {
       const wrap = document.createElement('div');
       wrap.className = 'kv__row';
 
-      const k = document.createElement('span');
+      const k = document.createElement('dt');
       k.className = 'kv__k';
       k.textContent = row.k;
 
-      const v = document.createElement('span');
+      const v = document.createElement('dd');
       v.className = 'kv__v';
-      if (row.cls === 'accent') v.classList.add('kv__v--accent');
-      if (row.vs) {
-        if (plane.vsFpm > 500) v.classList.add('kv__v--climb');
-        else if (plane.vsFpm < -500) v.classList.add('kv__v--descent');
-      }
-      if (row.small) v.style.fontSize = '11px';
       v.textContent = row.get(plane, airport);
-      v.title = v.textContent;
+      v.title = v.textContent === '—' ? '本次观测未提供该信息' : v.textContent;
 
       wrap.append(k, v);
       frag.append(wrap);
@@ -155,7 +117,9 @@ export function createInfoCard({ actions }) {
     if (plane === lastPlane) return;
     lastPlane = plane;
 
-    title.textContent = '目标信息';
+    el('mobileCount').hidden = true;
+    el('mobileTitle').textContent = '航班详情 · ' + (plane.callsign || plane.hex.toUpperCase());
+    el('cIcon').dataset.phase = plane.phase;
     cardEmpty.hidden = true;
     cardBody.hidden = false;
     clear.hidden = false;
@@ -175,20 +139,16 @@ export function createInfoCard({ actions }) {
 
     buildRows(plane, ctx.airport);
 
-    // 高度进度条：以 0–41000ft 映射，直观表达「高度层」
-    const altPct = plane.altFt == null ? 0 : Math.max(0, Math.min(100, (plane.altFt / 41000) * 100));
-    cBarFill.style.width = `${altPct.toFixed(1)}%`;
-
     const country = resolveCountry(plane);
-    const srcLabel = plane.source || '未知来源';
+    const srcLabel = plane.source?.split(' · ')[0] || '未知来源';
     cSource.textContent = country.source === 'hexblock' ? `${srcLabel} · 国别按地址块推断` : srcLabel;
   }
 
   function setFollowVisible(on) {
     unfollowBtn.hidden = !lastPlane;
     unfollowBtn.setAttribute('aria-pressed', String(on));
-    unfollowBtn.textContent = on ? '取消跟随' : '跟随目标';
+    unfollowBtn.querySelector('span').textContent = on ? '取消跟随' : '跟随航班';
   }
 
-  return { update, reveal, setNearby, setFollowVisible };
+  return { update, reveal, ...flights, setFollowVisible };
 }
