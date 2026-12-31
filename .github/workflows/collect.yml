@@ -1,7 +1,7 @@
 name: 采集 ADS-B 快照
 
 # 为什么不直接让浏览器连上游：
-#   上游聚合源（adsb.lol / airplanes.live）不发送 Access-Control-Allow-Origin，
+#   上游聚合源（adsb.lol / adsb.fi）不发送 Access-Control-Allow-Origin，
 #   浏览器无法跨域读取。GitHub Actions 的 runner 是服务端环境，
 #   没有同源策略限制，因此由它代取、落成静态 JSON，前端再读取 —— 这样才保住「零后端」。
 #
@@ -53,34 +53,29 @@ jobs:
           node-version: '22'
 
       - name: 采集快照
+        env:
+          RADIUS_NM: ${{ inputs.radius || '50' }}
         # 间隔放宽到 2.5 秒：adsb.lol 轻度过载时不报错、只静默返回空数组，
         # 采集端宁可慢一点，也不要把「假空域」写进产物。
         run: |
           node scripts/collect.mjs \
-            --out=.staging \
-            --radius=${{ inputs.radius || '50' }} \
+            --out="$RUNNER_TEMP/snapshots" \
+            --radius="$RADIUS_NM" \
             --interval=2500
 
       - name: 发布到 data 分支
         run: |
           set -euo pipefail
 
-          # ⚠ 必须先把产物挪到工作区之外：下面的清理会删掉仓库里的一切，
-          #   若先清理再复制，就会得到一个空的 data 分支（而流程仍然显示成功）。
-          mkdir -p "$RUNNER_TEMP/snapshots"
-          cp .staging/*.json "$RUNNER_TEMP/snapshots/"
-
-          test -n "$(ls -A "$RUNNER_TEMP/snapshots")" || { echo "采集产物为空，中止发布"; exit 1; }
+          # 快照和采集摘要存放在工作区之外，切换孤儿分支后仍可读取。
+          test -s "$RUNNER_TEMP/snapshots/index.json" || { echo "采集产物为空，中止发布"; exit 1; }
 
           git config user.name  "pixel-radar-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           # 用孤儿分支 + 强制推送，让 data 分支永远只有一个提交。
           # 否则每 5 分钟一次提交，一个月就是 8640 个提交，仓库会被撑爆。
-          git checkout --orphan data-publish
-          git rm -rf . --quiet || true
-          find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
-
+          git switch --orphan data-publish
           mkdir -p data/snapshots
           cp "$RUNNER_TEMP/snapshots/"*.json data/snapshots/
 
@@ -90,16 +85,16 @@ jobs:
           本分支由 `.github/workflows/collect.yml` 自动维护，**请勿手工提交**。
 
           `snapshots/<ICAO>.json` 是各预设机场周边空域的最新 ADS-B 快照，
-          由 GitHub Actions 每 5 分钟重新采集一次覆盖更新。
+          由 GitHub Actions 定时覆盖更新。实际采集时间请以各文件的 fetchedAt 为准。
 
           前端通过 `raw.githubusercontent.com` 直读本分支：该域名带
           `Access-Control-Allow-Origin: *`，且 CDN 缓存 5 分钟。
 
-          数据来源：adsb.lol（ODbL 许可）。仅供观察与学习，
+          数据来源包括 adsb.lol、adsb.fi 与 OpenSky，具体见快照的 source 字段。仅供观察与学习，
           不得用于飞行安全、导航或商业决策。
           EOF
 
-          git add -A
+          git add -- data/README.md data/snapshots/*.json
           git commit -m "snapshot: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           git push -f origin HEAD:data
 
@@ -109,17 +104,18 @@ jobs:
           {
             echo "### 快照采集结果"
             echo ""
-            if [ -f .staging/index.json ]; then
+            if [ -s "$RUNNER_TEMP/snapshots/index.json" ]; then
               node -e "
-                const m = require('./.staging/index.json');
+                const m = require(process.env.RUNNER_TEMP + '/snapshots/index.json');
                 console.log('| 机场 | 架数 | 来源 | 备注 |');
                 console.log('|---|---|---|---|');
                 for (const a of m.airports) {
-                  const note = a.error || (a.coverageGap ? '无接收覆盖' : '');
+                  const note = a.error || (a.coverageGap ? '暂无目标' : '');
                   console.log('| ' + a.icao + ' | ' + (a.count ?? 0) + ' | ' + (a.source || '—') + ' | ' + note + ' |');
                 }
                 console.log('');
-                console.log('合计：成功 ' + m.ok + ' / 失败 ' + m.fail);
+                const populated = m.airports.filter((a) => a.count > 0).length;
+                console.log('有目标 ' + populated + ' / 空快照 ' + (m.ok - populated) + ' / 失败 ' + m.fail);
               "
             else
               echo "未产出 index.json"

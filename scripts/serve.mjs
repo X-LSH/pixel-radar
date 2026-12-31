@@ -18,9 +18,13 @@ import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AIRPORTS } from '../src/data/airports.js';
+import { SOURCES } from '../src/config.js';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const PORT = Number(process.argv[2]) || 5173;
+// 本地快照是可选数据。仅已知机场缺少本地观测时返回 204，其它路径仍照常报错。
+const optionalSnapshots = new Set(AIRPORTS.map((ap) => join(ROOT, SOURCES.snapshotDir, ap.icao + '.json')));
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -61,6 +65,10 @@ const server = createServer(async (req, res) => {
       info = await stat(target).catch(() => null);
     }
     if (!info) {
+      if (optionalSnapshots.has(target)) {
+        res.writeHead(204, { 'Cache-Control': 'no-store' }).end();
+        return;
+      }
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end(`404 Not Found: ${req.url}`);
       return;

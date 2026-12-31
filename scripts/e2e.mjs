@@ -19,7 +19,7 @@
 
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { resolve, dirname } from 'node:path';
@@ -200,6 +200,16 @@ async function main() {
     await sleep(220);
   };
 
+  const clickControl = async (selector) => {
+    const pos = await evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      el.scrollIntoView({block: 'nearest'});
+      const r = el.getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2];
+    })()`);
+    await click(...pos);
+  };
+
   const key = async (k, code, vk) => {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, text: k === ' ' ? ' ' : undefined });
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
@@ -312,37 +322,30 @@ async function main() {
   check('雷达扫描线持续旋转（4 秒周期）', delta > 95 && delta < 175, `1.5s 内转了 ${delta.toFixed(1)}°`);
   check('扫描角归一在 [0,360)', a1 >= 0 && a1 < 360, `${a1.toFixed(1)}°`);
 
-  /* ── 4. 真实点击命中目标 ── */
-  let targetPos = await evaluate('window.__PIXEL_RADAR__.firstVisibleTarget()');
-  if (!targetPos) {
-    /**
-     * 快照半径 50nm 远大于默认档位的可视半径（约 ±24~33km），
-     * 目标分布是活的 —— 偶尔会全部落在屏外。先退一档扩大视口再取，
-     * 仍然取不到才判定失败（那是真的「雷达屏上无目标可点」）。
-     */
-    await evaluate('window.__PIXEL_RADAR__.zoomBy(-1)');
-    await sleep(350);
-    targetPos = await evaluate('window.__PIXEL_RADAR__.firstVisibleTarget()');
+  /* ── 3. 总览、轨迹与目标卡 ── */
+  await clickControl('#fitBtn');
+  const fit = await evaluate('document.getElementById("sbCount").textContent');
+  check('总览将目标纳入视野', fit === `屏内 ${s0.count} / ${s0.count}`, fit);
+  await shot('01-overview');
+  if (s0.feed.state === 'snapshot') {
+    // 快照只在下一次真实观测追加轨迹，持续渲染相同快照不能产生额外位移或采样。
+    await sleep(5300);
+    const later = await evaluate('window.__PIXEL_RADAR__.snapshot()');
+    check('静态快照保持位置与采样时间', later.feed.fetchedAt === s0.feed.fetchedAt
+      && JSON.stringify(later.sample) === JSON.stringify(s0.sample));
+    check('单份快照每个目标只记录一个点', later.trailPoints === later.count && !later.withTrail);
+  } else {
+    await sleep(13000);
+    const later = await evaluate('window.__PIXEL_RADAR__.snapshot()');
+    check('实时数据持续记录尾迹', later.withTrail > 0, `${later.withTrail} 架有尾迹`);
+    check('实时尾迹点数在增长', later.trailPoints > s0.trailPoints);
   }
-  check('屏内存在可点击目标', !!targetPos,
-    targetPos ? `${targetPos.callsign} @ ${Math.round(targetPos.x)},${Math.round(targetPos.y)}` : '无目标落在视口内');
-
-  /* ── 3b. 尾迹需要时间累积 —— 采样间隔 5 秒，等够两个采样点 ── */
-  console.log('  · 等待尾迹累积（采样间隔 5 秒）…');
-  await sleep(13000);
-  const trailStat = await evaluate('JSON.stringify(window.__PIXEL_RADAR__.snapshot())').then(JSON.parse);
-  check('尾迹已在记录', trailStat.withTrail > 0, `${trailStat.withTrail} 架有尾迹`);
   const trailPts = await evaluate('window.__PIXEL_RADAR__.pipeline.getTracker().trailPointCount()');
-  check('尾迹点数在增长', trailPts > 0, `${trailPts} 个轨迹点`);
   check('尾迹点数未失控（< 20000）', trailPts < 20000, `${trailPts}`);
 
-  if (targetPos) {
-    /**
-     * 点击前重新取一次坐标：上面等了 13 秒（尾迹采样），
-     * 飞机按地速早就飞出十几像素 —— 用陈旧坐标点击必然脱靶。
-     * 本地旧快照位置近乎冻结，脱靶被侥幸掩盖；线上数据一刷新就暴露。
-     */
-    const clickPos = await evaluate('window.__PIXEL_RADAR__.firstVisibleTarget()') || targetPos;
+  const clickPos = await evaluate('window.__PIXEL_RADAR__.firstVisibleTarget()');
+  check('屏内存在可点击目标', !!clickPos, clickPos?.callsign || clickPos?.hex);
+  if (clickPos) {
     await click(clickPos.x, clickPos.y);
     const card = await evaluate(`({
       visible: !document.getElementById('cardBody').hidden,
@@ -352,10 +355,19 @@ async function main() {
       airline: document.getElementById('cAirline').textContent,
     })`);
     check('点击后信息卡弹出', card.visible, JSON.stringify(card));
-    check('信息卡呼号与点击目标一致', card.callsign === clickPos.callsign,
+    check('信息卡呼号与点击目标一致', card.callsign === (clickPos.callsign || clickPos.hex.toUpperCase()),
       `期望 ${clickPos.callsign}，实得 ${card.callsign}`);
     check('信息卡字段数符合规格（11 行）', card.rows === 11, `${card.rows} 行`);
     check('信息卡显示承运人与阶段', !!card.phase && !!card.airline, `${card.phase} / ${card.airline}`);
+    if (s0.feed.state === 'snapshot') {
+      const meta = await evaluate(`(() => {
+        const radar = window.__PIXEL_RADAR__;
+        const selected = radar.store.get().selectedHex;
+        const item = radar.pipeline.getTracker().frame(Date.now(), 0).find(f => f.hex === selected);
+        return [item?.plane.obsAt, document.querySelector('#cAge').textContent];
+      })()`);
+      check('信息卡采用采集时刻', meta[0] === s0.feed.fetchedAt, meta[1]);
+    }
     await shot('02-infocard');
 
     // 统计口径必须自洽：空中 + 地面 = 总数
@@ -379,9 +391,9 @@ async function main() {
   const paused = await evaluate(`({
     paused: window.__PIXEL_RADAR__.store.get().paused,
     status: document.getElementById('sbMode').textContent,
-    btn: document.getElementById('pauseBtn').textContent.trim(),
+    btn: document.getElementById('pauseBtn').getAttribute('aria-label'),
   })`);
-  check('空格键暂停生效', paused.paused === true, JSON.stringify(paused));
+  check('空格键暂停生效', paused.paused === true && paused.btn === '继续', JSON.stringify(paused));
   check('暂停时状态栏有明确提示', /暂停/.test(paused.status), paused.status);
 
   // 暂停时扫描线必须真的停住，而不是继续慢慢转
@@ -395,6 +407,14 @@ async function main() {
   await key(' ', 'Space', 32);
   const resumed = await evaluate('window.__PIXEL_RADAR__.store.get().paused');
   check('再次空格恢复运行', resumed === false, `paused=${resumed}`);
+
+  await clickControl('#unfollowBtn');
+  check('信息卡可以跟随选中目标', await evaluate('!!window.__PIXEL_RADAR__.store.get().followHex'));
+  await clickControl('#clearTarget');
+  check('关闭信息卡一并取消跟随', await evaluate('!window.__PIXEL_RADAR__.store.get().followHex && document.getElementById("cardBody").hidden'));
+  await clickControl('#nearby button');
+  check('附近航班可定位到目标', await evaluate('!!window.__PIXEL_RADAR__.store.get().selectedHex'));
+  await clickControl('#clearTarget');
 
   /* ── 5. 控件：距离环 ── */
   await click(...(await evaluate(`(() => {
@@ -440,6 +460,8 @@ async function main() {
     const r = document.getElementById('airportBtn').getBoundingClientRect();
     return [r.left + r.width/2, r.top + r.height/2];
   })()`)));
+  const optionCount = await evaluate('document.querySelectorAll(".picker__item").length');
+  check('推荐不重复列出，机场列表共 30 项', optionCount === 30, String(optionCount));
   const pickerOpen = await evaluate('!document.querySelector(".picker").hidden');
   check('机场选择器可打开', pickerOpen === true, `hidden=${!pickerOpen}`);
 
@@ -453,6 +475,7 @@ async function main() {
   check('选择器搜索生效', pickerHits >= 1 && pickerHits <= 3, `命中 ${pickerHits} 项`);
 
   await key('Enter', 'Enter', 13);
+  check('选定机场后焦点回到机场按钮', await evaluate('document.activeElement.id === "airportBtn"'));
   for (let i = 0; i < 40; i++) {
     const icao = await evaluate('window.__PIXEL_RADAR__.store.get().airport.icao');
     if (icao === 'KJFK') break;
@@ -495,15 +518,56 @@ async function main() {
   })`);
   check('移动端无横向溢出', mobile.sw <= mobile.iw + 1, `scrollWidth=${mobile.sw} innerWidth=${mobile.iw}`);
   check('移动端分辨率自适应', mobile.res.w > 0 && mobile.res.w < 300, JSON.stringify(mobile.res));
+  check('手机初始折叠与内部状态一致', !mobile.panelVisible && await evaluate('!window.__PIXEL_RADAR__.store.get().panelOpen'));
   await shot('06-mobile');
+  await clickControl('#setBtn');
+  check('第一次点击即可展开控制面板', await evaluate('document.getElementById("panel").clientHeight > 0'));
+  await clickControl('#nearby button');
+  check('手机详情与雷达同时可见', await evaluate(`(() => {
+    const view = document.getElementById('viewport').getBoundingClientRect();
+    const card = document.getElementById('cCallsign').getBoundingClientRect();
+    return view.top > 0 && view.height > 150 && card.top >= view.bottom && card.bottom < innerHeight;
+  })()`));
+  await shot('07-mobile-card');
+  await clickControl('#clearTarget');
+  await clickControl('#setBtn');
+  await clickControl('#pauseBtn');
+  await clickControl('#airportBtn');
+  await send('Input.insertText', { text: 'ZBAA' });
+  await key('Enter', 'Enter', 13);
+  for (let i = 0; i < 50; i++) {
+    if (await evaluate('window.__PIXEL_RADAR__.snapshot().count > 0')) break;
+    await sleep(200);
+  }
+  const back = await evaluate('window.__PIXEL_RADAR__.snapshot()');
+  check('暂停中换回北京不残留纽约目标', back.airport === 'ZBAA' && back.count > 0
+    && back.sample.every((p) => p.lon > 110) && await evaluate('window.__PIXEL_RADAR__.store.get().paused'));
+  await clickControl('#pauseBtn');
+  await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+  await sleep(600);
+  check('320px 宽度无工具栏溢出', await evaluate(`['.topbar','.statusbar'].every((s) => {
+    const el = document.querySelector(s);
+    return el.scrollWidth <= el.clientWidth;
+  })`));
+  await shot('08-narrow');
+
+  /* ── 10. 导出手机画面并核对下载文件，避免沿用上一次的产物 ── */
+  const downloadPath = await mkdtemp(resolve(SHOTS, 'export-'));
+  await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath });
+  await clickControl('#shareBtn');
+  let png;
+  for (let i = 0; i < 30 && !png; i++) {
+    const file = (await readdir(downloadPath)).find((name) => /^pixel-radar-ZBAA-\d{4}-\d{2}-\d{6}\.png$/.test(name));
+    if (file) png = await readFile(resolve(downloadPath, file));
+    else await sleep(100);
+  }
+  const res = await evaluate('window.__PIXEL_RADAR__.stage.resolution');
+  check('导出 PNG 文件名、签名和像素尺寸正确', png?.length > 24
+    && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+    && png.readUInt32BE(16) === res.w * 3 && png.readUInt32BE(20) === (res.h + 30) * 3);
 
   await send('Emulation.setDeviceMetricsOverride', { width: 1512, height: 950, deviceScaleFactor: 1, mobile: false });
   await sleep(700);
-
-  /* ── 10. 截图导出 ── */
-  await evaluate('window.__PIXEL_RADAR__.togglePause()'); // 暂停让画面稳定
-  await sleep(300);
-  await evaluate('window.__PIXEL_RADAR__.togglePause()');
 
   /* ── 11. 控制台零报错 ── */
   check('无未捕获异常', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | ') || '0 条');

@@ -6,26 +6,26 @@
  * 定期落成静态 JSON，前端同源读取，零后端、零跨域、零密钥。
  *
  * 这是本项目唯一的网络出口，所以它对上游要足够礼貌：
- *   · 串行请求，默认间隔 1.1 秒（上游建议 1 req/s）；
+ *   · 串行请求，默认间隔 2 秒（上游建议 1 req/s）；
  *   · 失败指数退避，不重试风暴；
  *   · 逐机场写入，某个机场失败不影响其它机场。
  *
  * 用法：
- *   node scripts/collect.mjs                        采集全部 20 个机场
+ *   node scripts/collect.mjs                        采集全部 30 个机场
  *   node scripts/collect.mjs --icao=ZBAA,ZSPD       只采指定的
  *   node scripts/collect.mjs --radius=80            指定半径（海里）
  *   node scripts/collect.mjs --watch=300            每 300 秒循环采集
  *   node scripts/collect.mjs --out=../data/branch   自定义输出目录
  */
 
-import { writeFile, mkdir } from 'node:fs/promises';
+import { writeFile, mkdir, rename } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /* 复用前端的归一化与几何（纯函数、零依赖，Node 可直接导入）：
  * OpenSky 的 states 行要转成与 readsb 同构的原始帧，绝不另写一份映射 ——
  * 两份映射迟早会漂移，而漂移只表现为「兜底数据字段莫名缺失」。 */
-import { openSkyToRaw } from '../src/data/normalize.js';
+import { normalizePlane, openSkyToRaw } from '../src/data/normalize.js';
 import { bboxAround } from '../src/data/units.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -41,14 +41,14 @@ const hasFlag = (name) => argv.includes(`--${name}`);
 const ONLY = (argOf('icao') || '').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
 const RADIUS_NM = Math.max(5, Math.min(250, Number(argOf('radius', 50)) || 50));
 const OUT_DIR = resolve(ROOT, argOf('out', 'data/snapshots'));
-const WATCH = argOf('watch');
+const WATCH = argOf('watch', hasFlag('watch') ? '300' : null);
 const WATCH_SEC = WATCH === null ? 0 : Math.max(60, Number(WATCH) || 300);
 /**
  * 请求间隔。默认 2 秒，比上游「1 req/s」的建议更保守 —— 原因见下方
  * EMPTY_PROBE_MS 的注释：轻度过载时上游不报错，而是悄悄返回空集，
  * 所以宁可慢一点，也不要在采集结果里混进「假空域」。
  */
-const INTERVAL_MS = Math.max(200, Number(argOf('interval', 2000)) || 2000);
+const INTERVAL_MS = Math.max(1000, Number(argOf('interval', 2000)) || 2000);
 const MAX_RETRY = 3;
 /** 收到空结果时的复核等待（毫秒）：用来区分「限流」与「真的没覆盖」 */
 const EMPTY_PROBE_MS = 6000;
@@ -79,26 +79,33 @@ const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
  * ERR_UNSUPPORTED_ESM_URL_SCHEME，必须过 pathToFileURL。 */
 const { AIRPORTS } = await import(pathToFileURL(resolve(ROOT, 'src/data/airports.js')).href);
 
+/** 写完再替换，避免浏览器在 --watch 更新途中读到半个 JSON。 */
+async function writeJson(name, content) {
+  const target = resolve(OUT_DIR, name);
+  const temp = `${target}.${process.pid}.tmp`;
+  await writeFile(temp, content, 'utf8');
+  await rename(temp, target);
+}
+
 /* ── 单次拉取 ── */
 /** 对单个上游拉取（含重试与退避）。空结果**不算失败**，由上层决定怎么换源。 */
 async function fetchOne(ap, up) {
   let lastErr = null;
   for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
     try {
-      const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), 15000);
       const res = await fetch(up.url(ap.lat, ap.lon, RADIUS_NM), {
-        signal: ctl.signal,
+        signal: AbortSignal.timeout(15000),
         headers: { 'User-Agent': 'pixel-radar/0.1 (static radar snapshot collector)' },
       });
-      clearTimeout(timer);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       // adsb.lol 回 `ac`，adsb.fi 回 `aircraft` —— 两种都收（前端 extractRecords 同样兼容）
       const recs = Array.isArray(json.ac) ? json.ac
         : Array.isArray(json.aircraft) ? json.aircraft : null;
       if (!recs) throw new Error('响应结构异常：缺少 ac/aircraft 数组');
-      return { ac: recs, total: json.total ?? recs.length };
+      // 有些响应的 total 包括无坐标记录，不能据此阻止后续上游接力。
+      const ac = recs.filter((raw) => normalizePlane(raw));
+      return { ac, total: ac.length };
     } catch (e) {
       lastErr = e;
       // 403 / 429 是明确的限流信号，退避要更狠（adsb.lol 的 403 即限流硬形态）
@@ -143,18 +150,16 @@ async function fetchOpenSky(ap) {
   let lastErr = null;
   for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
     try {
-      const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), 20000);
       const res = await fetch(url, {
-        signal: ctl.signal,
+        signal: AbortSignal.timeout(20000),
         headers: { 'User-Agent': 'pixel-radar/0.1 (static radar snapshot collector)' },
       });
-      clearTimeout(timer);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
-      const rows = Array.isArray(json.states) ? json.states : [];
-      const ac = rows.map(openSkyToRaw).filter(Boolean);
-      return { ac, total: ac.length };
+      if (json.states !== null && !Array.isArray(json.states)) throw new Error('OpenSky 响应结构异常');
+      const ac = (json.states || []).map(openSkyToRaw).filter((raw) => normalizePlane(raw));
+      const observedAt = Number.isFinite(json.time) && json.time > 0 ? json.time * 1000 : null;
+      return { ac, total: ac.length, observedAt };
     } catch (e) {
       lastErr = e;
       if (attempt < MAX_RETRY - 1) await sleep(1000 * 2 ** attempt);
@@ -195,14 +200,14 @@ async function collectAirport(ap) {
   try {
     const os = await fetchOpenSky(ap);
     if (os.total > 0) {
-      return { upstream: 'opensky', ac: os.ac, total: os.total, coverageGap: false, viaOpensky: true };
+      return { upstream: 'opensky', observedAt: os.observedAt, ac: os.ac, total: os.total, coverageGap: false, viaOpensky: true };
     }
     empties.push('opensky');
   } catch (e) {
     lastErr = e;
   }
 
-  if (empties.length) {
+  if (empties.length === UPSTREAMS.length + 1) {
     return { upstream: empties.join('+'), ac: [], total: 0, coverageGap: true };
   }
   throw lastErr || new Error('全部上游失败');
@@ -226,12 +231,13 @@ async function runOnce(tag) {
 
   /** 落盘一个机场的快照并返回 index 条目 */
   async function writeAirport(ap, r) {
+    const fetchedAt = r.observedAt ?? Date.now();
     const payload = {
       icao: ap.icao,
       iata: ap.iata,
       name: ap.cn,
-      fetchedAt: Date.now(),
-      fetchedAtIso: new Date().toISOString(),
+      fetchedAt,
+      fetchedAtIso: new Date(fetchedAt).toISOString(),
       source: r.upstream,
       radiusNm: RADIUS_NM,
       center: { lat: ap.lat, lon: ap.lon },
@@ -240,7 +246,7 @@ async function runOnce(tag) {
       coverageGap: !!r.coverageGap,
       ac: r.ac,
     };
-    await writeFile(resolve(OUT_DIR, `${ap.icao}.json`), JSON.stringify(payload), 'utf8');
+    await writeJson(`${ap.icao}.json`, JSON.stringify(payload));
     return {
       icao: ap.icao, count: r.ac.length, fetchedAt: payload.fetchedAt,
       source: r.upstream, coverageGap: !!r.coverageGap,
@@ -285,7 +291,7 @@ async function runOnce(tag) {
       fail,
       airports: index.filter(Boolean),
     };
-    await writeFile(resolve(OUT_DIR, 'index.json'), JSON.stringify(meta, null, 2), 'utf8');
+    await writeJson('index.json', JSON.stringify(meta, null, 2));
   };
   await writeIndex();
 
@@ -332,15 +338,16 @@ if (WATCH_SEC > 0) {
   // 用 while 而非 setInterval：一轮没跑完就不开下一轮，避免请求叠加
   for (;;) {
     round++;
+    const start = Date.now();
     try {
       await runOnce(`第 ${round} 轮 ${stamp()}`);
     } catch (e) {
       console.error('本轮异常：', e.message);
     }
-    await sleep(WATCH_SEC * 1000);
+    await sleep(Math.max(INTERVAL_MS, WATCH_SEC * 1000 - (Date.now() - start)));
   }
 } else {
-  const { fail } = await runOnce(stamp());
+  const { ok } = await runOnce(stamp());
   // 全部失败说明上游或网络有问题，用非零退出码让 CI 察觉
-  process.exit(fail > 0 && fail === (ONLY.length || AIRPORTS.length) ? 1 : 0);
+  process.exitCode = ok ? 0 : 1;
 }

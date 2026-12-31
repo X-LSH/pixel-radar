@@ -268,7 +268,7 @@ export function createSpriteLibrary() {
 
     // 轮廓：把白色剪影向八邻域膨胀一圈成暗色底。
     // 画布比剪影大 1px，因此膨胀不会被裁掉，四边轮廓完整。
-    ctx.globalAlpha = 0.45;
+    ctx.globalAlpha = 0.65;
     for (let oy = -1; oy <= 1; oy++) {
       for (let ox = -1; ox <= 1; ox++) {
         if (!ox && !oy) continue;
@@ -276,6 +276,10 @@ export function createSpriteLibrary() {
       }
     }
     ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-in';
+    ctx.fillStyle = '#030a06';
+    ctx.fillRect(0, 0, CANVAS, CANVAS);
+    ctx.globalCompositeOperation = 'source-over';
 
     // 用 source-in 把剪影整体染成目标色
     const solid = document.createElement('canvas');

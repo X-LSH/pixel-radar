@@ -17,7 +17,7 @@
  */
 
 import { PAL, VIEW } from '../config.js';
-import { drawText } from './bitfont.js';
+import { drawText, measure } from './bitfont.js';
 import { destination } from '../core/geo.js';
 
 /** 公里网格的候选间距（km），取第一个使像素间距落在可读区间的档位 */
@@ -258,13 +258,6 @@ function drawRings(ctx, w, h, proj, activeRingKm) {
         ctx.lineTo(Math.round(x1) + 0.5, Math.round(y1) + 0.5);
       }
       ctx.stroke();
-
-      // 环标签放在 45° 方向（右下），避开中心区域的信息
-      const lx = cx + r * Math.SQRT1_2 + 3;
-      const ly = cy + r * Math.SQRT1_2 - 5;
-      if (lx < w - 40 && ly > 8 && ly < h - 12) {
-        drawText(ctx, `${km}KM`, Math.round(lx), Math.round(ly), PAL.compass);
-      }
     }
   }
 
@@ -276,6 +269,24 @@ function drawRings(ctx, w, h, proj, activeRingKm) {
   ctx.moveTo(Math.round(cx) - 5, Math.round(cy) + 0.5);
   ctx.lineTo(Math.round(cx) + 5, Math.round(cy) + 0.5);
   ctx.stroke();
+}
+
+/** 底图带有预留边距。环标签要根据真实视口放置，平移时才能避免半截文字。 */
+export function drawRingLabel(ctx, w, h, proj, km) {
+  const offset = km / proj.kmPerPx * Math.SQRT1_2;
+  if (offset < 7) return;
+  const text = `${km}KM`;
+  const width = measure(text);
+  for (const dy of [offset, -offset]) {
+    const y = Math.round(proj.cy + dy - 4);
+    if (y < 28 || y > h - 32) continue;
+    for (const dx of [offset + 4, -offset - width - 4]) {
+      const x = Math.round(proj.cx + dx);
+      if (x < 6 || x + width > w - 6) continue;
+      drawText(ctx, text, x, y, PAL.compass);
+      return;
+    }
+  }
 }
 
 /* ----------------------------------------------------------------

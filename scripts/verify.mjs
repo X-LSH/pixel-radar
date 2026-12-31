@@ -843,10 +843,10 @@ group('快照源链路（镜像竞速与判死）');
       try { await src(() => ({ repo: '', branch: 'data' })).run(ctx); } catch (e) { threw = e; }
       ok('全 404 时报 FetchError 而非挂起', threw && threw.name === 'FetchError', threw ? threw.name : '未抛错');
       const dead = mod.deadSnapshotPaths();
-      ok('全部镜像 URL 判死（无漏网候选）', dead.urls.length === SOURCES.mirrorTemplates.length,
+      ok('全部镜像 URL 进入冷却', dead.urls.filter((u) => u.startsWith('https:')).length === SOURCES.mirrorTemplates.length,
         `dead=${dead.urls.length}`);
-      ok('同源目录判死（后续周期不再请求）', dead.dirs.includes(SOURCES.snapshotDir),
-        dead.dirs.join(',') || '未判死');
+      const local = `${SOURCES.snapshotDir}/${ctx.icao}.json`;
+      ok('同源文件单独冷却，不影响其它机场', dead.urls.includes(local), local);
     }
 
     /* 用例 5：某镜像挂死不返回 → 新鲜结果先到即收口，不被拖垮 */

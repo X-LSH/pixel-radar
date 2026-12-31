@@ -62,7 +62,7 @@ export function detectPhase(p) {
   const gs = p.gsKt == null ? 0 : p.gsKt;
 
   if (p.onGround) {
-    return gs < T.taxiKt ? PHASES.TAXI : PHASES.GROUND;
+    return gs > 0 && gs < T.taxiKt ? PHASES.TAXI : PHASES.GROUND;
   }
 
   if (alt < T.lowFt && vs > T.climbFpm) return PHASES.CLIMB;

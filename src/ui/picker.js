@@ -127,7 +127,7 @@ function matches(ap, q) {
 }
 
 export function createPicker({ current, onPick }) {
-  const root = document.createElement('div');
+  const root = document.createElement('dialog');
   root.className = 'picker';
   root.hidden = true;
   root.setAttribute('role', 'dialog');
@@ -136,8 +136,9 @@ export function createPicker({ current, onPick }) {
   root.innerHTML = `
     <div class="picker__box">
       <div class="picker__head">
-        <input class="picker__input" type="text" spellcheck="false" autocomplete="off"
+        <input class="picker__input" type="search" aria-label="搜索机场" spellcheck="false" autocomplete="off"
                placeholder="搜索 ICAO / IATA / 城市名，例如 ZBAA、PEK、东京">
+        <button class="icon-btn picker__close" type="button" aria-label="关闭机场选择器">×</button>
       </div>
       <div class="picker__hint"></div>
       <div class="picker__list"></div>
@@ -147,6 +148,7 @@ export function createPicker({ current, onPick }) {
   const input = root.querySelector('.picker__input');
   const list = root.querySelector('.picker__list');
   const hint = root.querySelector('.picker__hint');
+  const trigger = document.getElementById('airportBtn');
 
   let cursor = 0;
   let visible = [];
@@ -157,6 +159,7 @@ export function createPicker({ current, onPick }) {
     const hits = AIRPORTS.filter((ap) => matches(ap, query));
     const groups = new Map();
     for (const ap of hits) {
+      if (!query.trim() && ap.icao === recommended.icao) continue;
       const g = regionOf(ap.icao);
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push(ap);
@@ -231,17 +234,23 @@ export function createPicker({ current, onPick }) {
   }
 
   function open() {
+    if (root.open) return;
     currentIcao = current();
     recommended = recommendAirport();
     root.hidden = false;
+    root.showModal();
+    trigger.setAttribute('aria-expanded', 'true');
     input.value = '';
+    list.scrollTop = 0;
     build('');
-    // 焦点放到搜索框，键盘用户可以直接打字
-    setTimeout(() => input.focus(), 0);
+    input.focus();
   }
 
   function close() {
+    root.close();
     root.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.focus({ preventScroll: true });
   }
 
   function pick(icao) {
@@ -251,7 +260,13 @@ export function createPicker({ current, onPick }) {
     onPick(ap);
   }
 
+  root.querySelector('.picker__close').addEventListener('click', close);
+  root.addEventListener('cancel', (e) => { e.preventDefault(); close(); });
   input.addEventListener('input', () => build(input.value));
+  list.addEventListener('focusin', (e) => {
+    const item = e.target.closest('.picker__item');
+    if (item) { cursor = Number(item.dataset.index); paintCursor(); }
+  });
   list.addEventListener('click', (e) => {
     const item = e.target.closest('.picker__item');
     if (item) pick(item.dataset.icao);
@@ -261,6 +276,7 @@ export function createPicker({ current, onPick }) {
   });
 
   root.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       close();
@@ -272,9 +288,10 @@ export function createPicker({ current, onPick }) {
       if (!n) return;
       cursor = (cursor + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
       paintCursor();
+      if (e.target !== input) list.querySelectorAll('.picker__item')[cursor].focus();
       return;
     }
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && e.target === input) {
       e.preventDefault();
       const cur = list.querySelectorAll('.picker__item')[cursor];
       if (cur) pick(cur.dataset.icao);

@@ -16,7 +16,8 @@
     "build:shapes": "node scripts/build-data.mjs --only-shapes",
     "verify": "node scripts/verify.mjs",
     "e2e": "node scripts/e2e.mjs",
-    "check": "node --check src/main.js && node scripts/verify.mjs"
+    "test": "node scripts/radar.test.mjs",
+    "check": "node scripts/verify.mjs && npm test"
   },
   "dependencies": {},
   "devDependencies": {}

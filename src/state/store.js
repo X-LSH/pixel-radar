@@ -9,7 +9,8 @@
  * 渲染层不允许直接写 state（避免「谁改的」无法追溯）。
  */
 
-import { DEFAULTS, STORE_KEYS } from '../config.js';
+import { DEFAULTS, RES, STORE_KEYS, VIEW } from '../config.js';
+import { AIRPORT_BY_ICAO } from '../data/airports.js';
 
 /** 只持久化这些键，其余属于会话态 */
 const PERSISTED = [
@@ -27,6 +28,29 @@ const PERSISTED_SET = new Set(PERSISTED);
  */
 const PERSIST_DEBOUNCE_MS = 250;
 
+export function validRelayUrl(value) {
+  if (typeof value !== 'string') return false;
+  if (!value) return true;
+  try {
+    const url = new URL(value);
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password && !value.includes('#');
+  } catch {
+    return false;
+  }
+}
+
+function validSetting(key, value) {
+  if (typeof value !== typeof DEFAULTS[key]) return false;
+  switch (key) {
+    case 'airportIcao': return Object.hasOwn(AIRPORT_BY_ICAO, value);
+    case 'ringKm': return VIEW.rings.includes(value);
+    case 'zoomIndex': return Number.isInteger(value) && value >= 0 && value < VIEW.zoomMults.length;
+    case 'scale': return value === 0 || RES.scaleSteps.includes(value);
+    case 'relayUrl': return validRelayUrl(value);
+    default: return true;
+  }
+}
+
 function loadPersisted() {
   try {
     const raw = localStorage.getItem(STORE_KEYS.settings);
@@ -34,7 +58,7 @@ function loadPersisted() {
     const obj = JSON.parse(raw);
     if (!obj || typeof obj !== 'object') return {};
     const out = {};
-    for (const k of PERSISTED) if (k in obj) out[k] = obj[k];
+    for (const k of PERSISTED) if (validSetting(k, obj[k])) out[k] = obj[k];
     return out;
   } catch {
     // 隐私模式 / 存储被禁用：静默降级为默认设置，不影响主流程

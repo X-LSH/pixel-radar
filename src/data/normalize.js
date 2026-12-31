@@ -12,18 +12,11 @@
  */
 
 import { detectPhase } from './phases.js';
+import { ktToKmh, mToFt, msToKt } from './units.js';
 
-/** 1 海里 = 1.852 km */
-export const KM_PER_NM = 1.852;
-/** 1 英尺 = 0.3048 m */
-export const M_PER_FT = 0.3048;
-
-export const nmToKm = (nm) => nm * KM_PER_NM;
-export const kmToNm = (km) => km / KM_PER_NM;
-export const ftToM = (ft) => ft * M_PER_FT;
-export const ktToKmh = (kt) => kt * KM_PER_NM;
+export { KM_PER_NM, M_PER_FT, nmToKm, kmToNm, ftToM, ktToKmh } from './units.js';
 /** 节 → km/min，用于帧间外推 */
-export const ktToKmPerMin = (kt) => kt * KM_PER_NM / 60;
+export const ktToKmPerMin = (kt) => ktToKmh(kt) / 60;
 
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
@@ -41,7 +34,7 @@ export function cleanCallsign(v) {
  * 因此只分 5 类，不做精确型号识别 —— 屏上只有 12×12 像素。
  * ---------------------------------------------------------------- */
 const WIDEBODY = /^(A3[3-9]|A38|B74|B76|B77|B78|B787|IL96|A30|A310|MD11|B767)/;
-const NARROW = /^(A31|A32|A19|A20|A21|A22|B73|B75|B71|MD8|MD9|E1[7-9]|E29|CRJ|RJ|SU9|SSJ|C919)/;
+const NARROW = /^(A31|A32|A19|A20|A21|A22|B73|B3[789]M|B3XM|BCS[13]|B75|B71|MD8|MD9|E1[7-9]|E29|CRJ|RJ|SU9|SSJ|C919)/;
 const PROP = /^(AT[2-7]|DH8|DH7|DHC|C20[78]|C208|PC12|BE20|BE30|SF34|SB20|L410|AN[2-4]|F50|F27|JS3|TBM|M20|PA[23]|SR2|C17[2-5]|TEX2)/;
 const HELI = /^(H60|H47|H53|R22|R44|R66|EC[1-5]|EC35|AS[3-6]|B40[67]|A109|A139|AW13|S76|S92|UH|CH|NH90|MD90)/;
 
@@ -125,7 +118,7 @@ export function flightNumberOf(callsign) {
 export function normalizePlane(raw, sourceId = 'unknown') {
   if (!raw || typeof raw !== 'object') return null;
 
-  const hex = typeof raw.hex === 'string' ? raw.hex.toLowerCase() : null;
+  const hex = typeof raw.hex === 'string' ? raw.hex.trim().toLowerCase() : null;
   if (!hex) return null;
 
   const lat = num(raw.lat);
@@ -165,13 +158,13 @@ export function normalizePlane(raw, sourceId = 'unknown') {
     lon,
     /** 高度（英尺）。地面为 0。 */
     altFt: alt === null ? null : Math.round(alt),
-    altIsGeom: altBaro === null && altGeom !== null,
+    altIsGeom: !onGround && altBaro === null && altGeom !== null,
     onGround,
 
     /** 地速（节） */
     gsKt: gs === null ? null : Math.round(gs),
     /** 航迹角（度，真北顺时针） */
-    trackDeg: track === null ? 0 : track,
+    trackDeg: track === null ? 0 : ((track % 360) + 360) % 360,
     /** 垂直速率（英尺/分） */
     vsFpm: Math.round(vs),
 
@@ -206,7 +199,8 @@ export function extractRecords(json) {
   return [];
 }
 
-/** OpenSky states 数组 → 上游风味记录（便于复用 normalizePlane） */
+/** OpenSky states → readsb。气压高度与几何高度分别换算，保留缺测值。
+ * https://openskynetwork.github.io/opensky-api/rest.html#all-state-vectors */
 export function openSkyToRaw(row) {
   if (!Array.isArray(row) || row.length < 11) return null;
   return {
@@ -215,11 +209,12 @@ export function openSkyToRaw(row) {
     origin_country: row[2],
     lat: row[6],
     lon: row[5],
-    alt_baro: row[13] != null ? row[13] : (row[7] != null ? row[7] / M_PER_FT : null),
+    alt_baro: Number.isFinite(row[7]) ? mToFt(row[7]) : null,
+    alt_geom: Number.isFinite(row[13]) ? mToFt(row[13]) : null,
     on_ground: row[8],
-    gs: row[9] != null ? row[9] / KM_PER_NM : null, // m/s → kt
+    gs: Number.isFinite(row[9]) ? msToKt(row[9]) : null,
     track: row[10],
-    baro_rate: row[11] != null ? row[11] / M_PER_FT * 60 : null, // m/s → ft/min
+    baro_rate: Number.isFinite(row[11]) ? mToFt(row[11]) * 60 : null,
     category: row[17] != null ? String(row[17]) : null,
   };
 }

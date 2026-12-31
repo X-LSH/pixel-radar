@@ -13,7 +13,7 @@
 
 import { RES, VIEW, PAL, PERF, CLAMP } from '../config.js';
 import { Projection } from '../core/geo.js';
-import { drawBasemap } from './basemap.js';
+import { drawBasemap, drawRingLabel } from './basemap.js';
 import { createSweep } from './sweep.js';
 import { drawTrails } from './trails.js';
 import { drawPlanes, pickAt, cullByDistance } from './planes.js';
@@ -88,7 +88,7 @@ export function createStage({ canvas, settings }) {
       h = Math.ceil(cssH / s);
     }
 
-    const changed = w !== W || h !== H || s !== scale;
+    const changed = w !== W || h !== H || s !== scale || canvas.width !== w || canvas.height !== h;
     if (!changed) return false;
 
     W = w;
@@ -240,6 +240,7 @@ export function createStage({ canvas, settings }) {
       const dx = Math.round(anchorX - bmap.anchorX) - bmap.margin;
       const dy = Math.round(anchorY - bmap.anchorY) - bmap.margin;
       ctx.drawImage(bmap.cv, dx, dy);
+      drawRingLabel(ctx, W, H, proj, ringKm);
     } else {
       ctx.fillStyle = PAL.bg;
       ctx.fillRect(0, 0, W, H);
@@ -254,11 +255,8 @@ export function createStage({ canvas, settings }) {
     });
 
     /* 3) 雷达扫描（中心在天线，即机场位置） */
-    sweep.setEnabled(settings.sweepOn && !o.paused);
-    // 推进扫描角。这一步必须在这里发生 —— 漏掉它就得到一块永远停在
-    // 000 度的「死屏」，而且数值化的画面断言（只数亮像素）抓不到，
-    // 只有真去看渲染结果才会发现。暂停时 sweep 已被 disable，不会推进。
-    sweep.update(o.dtMs || 0);
+    sweep.setEnabled(settings.sweepOn);
+    if (!o.paused) sweep.update(o.dtMs || 0);
     const radius = Math.hypot(
       Math.max(anchorX, W - anchorX),
       Math.max(anchorY, H - anchorY),
@@ -302,7 +300,7 @@ export function createStage({ canvas, settings }) {
      * 噪点必须逐帧推进，否则 `noiseTiles` 永远停在第 0 张、偏移永远是
      * NOISE_OFFSETS[0]，整屏就是一张静止纹理，「信号噪声」的语义没了。
      * 暂停时不推进：规格要求「暂停时画面真正静止」，噪点闪烁属于画面内容。 */
-    if (!o.paused) crt.tick(o.dtMs || 0);
+    if (!o.paused && !o.reducedMotion && settings.crt && settings.noise) crt.tick(o.dtMs || 0);
     crt.draw(ctx, {
       crt: settings.crt,
       scanlines: settings.scanlines,
@@ -315,17 +313,17 @@ export function createStage({ canvas, settings }) {
    * 对外
    * ------------------------------------------------------------ */
   function setAirport(nextAirport, nextShapes, nextClipDeg) {
+    if (airport !== nextAirport) panKm = { x: 0, y: 0 };
     airport = nextAirport;
     shapes = nextShapes;
     clipDeg = Number.isFinite(nextClipDeg) ? nextClipDeg : DEFAULT_CLIP_DEG;
     proj.setCenter(airport.lat, airport.lon);
-    panKm = { x: 0, y: 0 };
     applyView();
     invalidateBasemap();
   }
 
   function pick(px, py, frame, radius) {
-    return pickAt(frame, proj, px, py, radius);
+    return pickAt(cullByDistance(frame, proj, PERF.hardCutoff), proj, px, py, radius);
   }
 
   /** 屏幕坐标 → 相对机场的公里偏移（供跟随、拾取调试使用） */
@@ -352,6 +350,16 @@ export function createStage({ canvas, settings }) {
     applyView();
   }
 
+  /** 总览档可能没有平移空间。主动定位时，放大到能居中目标的最近档位。 */
+  function focusOn(lat, lon) {
+    const p = proj.project(lat, lon);
+    const margin = clipDeg * KM_PER_DEG - 4 - Math.max(Math.abs(p.x), Math.abs(p.y));
+    const extent = Math.hypot(W / 2, H / 2) * baseKmPerPx();
+    const index = VIEW.zoomMults.findIndex((m) => extent / m <= margin);
+    if (index > zoomIndex) zoomTo(index);
+    centerOn(lat, lon, false);
+  }
+
   return {
     resize,
     render,
@@ -362,6 +370,7 @@ export function createStage({ canvas, settings }) {
     panBy,
     pick,
     centerOn,
+    focusOn,
     invalidateBasemap,
     get proj() { return proj; },
     get sweep() { return sweep; },

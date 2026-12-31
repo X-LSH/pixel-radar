@@ -21,6 +21,7 @@ export const ftToM = (ft) => ft * M_PER_FT;
 export const mToFt = (m) => m / M_PER_FT;
 export const ktToKmh = (kt) => kt * KM_PER_NM;
 export const ktToMs = (kt) => (kt * KM_PER_NM) / 3.6;
+export const msToKt = (ms) => (ms * 3.6) / KM_PER_NM;
 /** 节 → 每秒公里，用于逐帧外推 */
 export const ktToKmPerSec = (kt) => (kt * KM_PER_NM) / 3600;
 

@@ -19,7 +19,7 @@ import { agoText, group } from '../data/units.js';
 
 const el = (id) => document.getElementById(id);
 
-export function createInfoCard({ store }) {
+export function createInfoCard({ actions }) {
   const cardEmpty = el('cardEmpty');
   const cardBody = el('cardBody');
   const cCallsign = el('cCallsign');
@@ -31,8 +31,54 @@ export function createInfoCard({ store }) {
   const cAge = el('cAge');
   const unfollowBtn = el('unfollowBtn');
 
+  const title = el('cardTitle');
+  const clear = el('clearTarget');
+  const nearby = el('nearby');
+  const hint = el('cardHint');
+  const block = cardBody.closest('.block');
   let lastRender = 0;
-  let lastHex = null;
+  let lastPlane = null;
+  let nearbyFrame = null;
+
+  clear.addEventListener('click', () => actions.setSelected(null));
+  unfollowBtn.addEventListener('click', () => actions.toggleFollow());
+  nearby.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (btn) actions.focusTarget(btn.dataset.hex);
+  });
+
+  /** 小屏下目标面板只有半屏高，展开后优先露出所选航班。 */
+  function reveal() {
+    const panel = el('panel');
+    const top = block.getBoundingClientRect().top - panel.getBoundingClientRect().top;
+    if (top < 0 || top + block.offsetHeight > panel.clientHeight) panel.scrollTop += top;
+  }
+
+  function setNearby(frame, airport) {
+    if (frame === nearbyFrame) return;
+    nearbyFrame = frame;
+    title.textContent = frame.length ? '附近航班' : '目标信息';
+    hint.textContent = frame.length ? '选择航班定位 · 双击飞机跟随' : '暂无目标，可切换机场查看其他空域';
+    const rows = frame.map(({ plane, lat, lon }) => ({
+      plane, km: distKm(airport.lat, airport.lon, lat, lon),
+    })).sort((a, b) => a.km - b.km).slice(0, 3);
+    // 复用按钮，实时更新距离时保留键盘焦点。
+    while (nearby.childElementCount > rows.length) nearby.lastElementChild.remove();
+    rows.forEach(({ plane, km }, i) => {
+      let btn = nearby.children[i];
+      if (!btn) {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.innerHTML = '<b></b><span></span><span></span>';
+        nearby.append(btn);
+      }
+      btn.dataset.hex = plane.hex;
+      btn.dataset.phase = plane.phase;
+      btn.children[0].textContent = plane.callsign || plane.hex.toUpperCase();
+      btn.children[1].textContent = PHASE_LABEL[plane.phase];
+      btn.children[2].textContent = `${km.toFixed(1)} km`;
+    });
+  }
 
   const TYPE_CLASS_CN = {
     wide: '宽体', narrow: '窄体', prop: '螺旋桨', heli: '旋翼', unknown: '未识别',
@@ -50,7 +96,7 @@ export function createInfoCard({ store }) {
     } },
     { k: '高度', cls: 'accent', get: (p) => altText(p.altFt, p.altIsGeom) },
     { k: '地速', cls: 'accent', get: (p) => (p.gsKt == null ? '—' : `${group(p.gsKt)} kt`) },
-    { k: '航向', get: (p) => (p.has && p.has.track ? `${Math.round(p.trackDeg)}\u00b0` : '—') },
+    { k: '航向', get: (p) => (p.has && p.has.track ? `${Math.round(p.trackDeg) % 360}\u00b0` : '—') },
     { k: '垂直速度', vs: true, get: (p) => (p.has && p.has.vs ? `${vsArrow(p.vsFpm)} ${vsText(p.vsFpm)}`.trim() : '—') },
     { k: '经纬度', get: (p) => `${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}`, small: true },
     { k: '距机场', get: (p, airport) => (airport ? `${distKm(airport.lat, airport.lon, p.lat, p.lon).toFixed(1)} km` : '—') },
@@ -60,6 +106,8 @@ export function createInfoCard({ store }) {
     cardEmpty.hidden = false;
     cardBody.hidden = true;
     unfollowBtn.hidden = true;
+    clear.hidden = true;
+    nearbyFrame = null;
   }
 
   function buildRows(plane, airport) {
@@ -91,31 +139,27 @@ export function createInfoCard({ store }) {
 
   /**
    * @param {object|null} plane 当前选中的目标（归一化模型）
-   * @param {object} ctx { airport, followHex, now }
+   * @param {object} ctx { airport, followHex }
    */
   function update(plane, ctx) {
-    const now = ctx.now || Date.now();
-    const switched = plane && plane.hex !== lastHex;
-    const due = now - lastRender >= PERF.cardThrottleMs;
-
     if (!plane) {
-      if (lastHex !== null) {
-        renderEmpty();
-        lastHex = null;
-      }
+      if (lastPlane) renderEmpty();
+      lastPlane = null;
       return;
     }
 
-    // 换目标立即刷新（不能等节流）；同一目标则按 1 秒节流
-    if (!switched && !due) return;
+    const now = Date.now();
+    if (plane === lastPlane && now - lastRender < PERF.cardThrottleMs) return;
     lastRender = now;
-    lastHex = plane.hex;
+    cAge.textContent = plane.obsAt ? agoText(plane.obsAt, now) : '—';
+    if (plane === lastPlane) return;
+    lastPlane = plane;
 
+    title.textContent = '目标信息';
     cardEmpty.hidden = true;
     cardBody.hidden = false;
-    unfollowBtn.hidden = !ctx.followHex;
-    if (ctx.followHex) unfollowBtn.textContent = '取消跟随';
-
+    clear.hidden = false;
+    setFollowVisible(!!ctx.followHex);
     cCallsign.textContent = plane.callsign || plane.hex.toUpperCase();
 
     const phaseLabel = PHASE_LABEL[plane.phase] || '—';
@@ -138,14 +182,13 @@ export function createInfoCard({ store }) {
     const country = resolveCountry(plane);
     const srcLabel = plane.source || '未知来源';
     cSource.textContent = country.source === 'hexblock' ? `${srcLabel} · 国别按地址块推断` : srcLabel;
-    // 观测时刻用墙钟：obsAt 是 Date.now()（epoch），而 ctx.now 是 rAF 时间戳，
-    // 两者相减是巨大负数，会被 agoText 钳成 0 —— 「最后更新」就永远显示「刚刚」。
-    cAge.textContent = plane.obsAt ? agoText(plane.obsAt) : '实时';
   }
 
   function setFollowVisible(on) {
-    unfollowBtn.hidden = !on;
+    unfollowBtn.hidden = !lastPlane;
+    unfollowBtn.setAttribute('aria-pressed', String(on));
+    unfollowBtn.textContent = on ? '取消跟随' : '跟随目标';
   }
 
-  return { update, renderEmpty, setFollowVisible };
+  return { update, reveal, setNearby, setFollowVisible };
 }

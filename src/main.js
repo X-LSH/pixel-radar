@@ -1,20 +1,9 @@
-/**
- * Pixel Radar · 主控
- * ---------------------------------------------------------------
- * 职责：把 store / stage / pipeline / 界面 / 输入缝合起来，并驱动主循环。
- *
- * 启动顺序是有讲究的：
- *   1. 先按「时区推荐」或上次选择确定机场；
- *   2. 再加载该机场的地理形状（按需动态 import，只有它自己的那份）；
- *   3. 然后给数据管线一个有限预算尝试真实源，失败即报「数据中断」；
- *   4. 最后撤掉启动幕。
- * 这样用户看到的是一块已经就位的雷达屏，而不是「先空转再慢慢长出来」。
- */
+/** Pixel Radar · 主控：组合舞台、数据管线和界面，驱动主循环。 */
 
 import { PERF, VIEW, CLAMP } from './config.js';
 import { createStore } from './state/store.js';
 import { createStage } from './render/stage.js';
-import { computeStats } from './render/planes.js';
+import { computeStats, coverage } from './render/planes.js';
 import { createPipeline } from './data/pipeline.js';
 import { createChrome } from './ui/chrome.js';
 import { createInfoCard } from './ui/infocard.js';
@@ -28,14 +17,7 @@ import { kmToNm } from './data/units.js';
 
 const $ = (id) => document.getElementById(id);
 
-/**
- * 推断当前站点所属的 GitHub 仓库，用于直读 data 分支的快照。
- *
- * 为什么放到运行时推断而不是写死：同一份源码要同时跑在
- * `localhost`（只用同源快照）和 `x-lsh.github.io/pixel-radar`
- * （要读 data 分支）上，任何写死的仓库名都会让其中一个环境失效。
- * 非 github.io 域名一律返回空串，此时快照只走同源路径。
- */
+/** GitHub Pages 直读 data 分支，其它环境同时尝试本地文件与兜底仓库。 */
 function detectRepo() {
   const m = /^([a-z0-9-]+)\.github\.io$/i.exec(location.hostname);
   if (!m) return '';
@@ -58,25 +40,12 @@ async function boot() {
   const canvas = $('screen');
   const stage = createStage({ canvas, settings });
 
-  /**
-   * 持久化的视图设置必须真正灌给舞台：漏掉这一步，侧栏会高亮上次的 50km、
-   * 屏幕却按默认 20km 画环；zoomIndex 与舞台脱钩后，下次滚轮还会跨档跳变。
-   */
-  const ringKm = VIEW.rings.includes(settings.ringKm) ? settings.ringKm : VIEW.defaultRing;
-  const zoomIndex = CLAMP(settings.zoomIndex, 0, VIEW.zoomMults.length - 1);
-  if (ringKm !== settings.ringKm || zoomIndex !== settings.zoomIndex) {
-    store.set({ ringKm, zoomIndex }, { silent: true }); // 越界值纠回默认，避免控件高亮落空
-  }
-  stage.setRing(ringKm);
-  stage.zoomTo(zoomIndex);
+  stage.setRing(settings.ringKm);
+  stage.zoomTo(settings.zoomIndex);
 
-  /* ── 3) 界面 ──
-   * actions 必须先以**同一个对象引用**交给 chrome，之后再填充实现。
-   * 如果在这里传字面量 {}，chrome 闭包捕获的就是那个空对象，
-   * 后定义的 actions 根本无法被感知 —— 所有按钮都会静默失效。 */
   const actions = {};
   const chrome = createChrome({ store, actions });
-  const card = createInfoCard({ store });
+  const card = createInfoCard({ actions });
   const viewport = $('viewport');
 
   /* ── 会话态 ── */
@@ -87,6 +56,10 @@ async function boot() {
   let statsAcc = 0;
   let fps = 60;
   let booted = false;
+  let airportVersion = 0;
+  let pausedFeed = null;
+  const narrow = window.matchMedia('(max-width: 940px)');
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
   /* ── 4) 数据管线 ── */
   const pipeline = createPipeline({
@@ -107,6 +80,7 @@ async function boot() {
     openPicker: () => picker.open(),
     togglePause: () => {
       const next = !store.get().paused;
+      pausedFeed = next ? store.get().feed : null;
       store.set({ paused: next });
       chrome.setStatus(statusOf());
     },
@@ -117,12 +91,23 @@ async function boot() {
       chrome.syncControls(store.get());
       chrome.setStatus(statusOf());
     },
+    fitTargets: () => {
+      if (!frame.length) return;
+      const { ringKm, zoomIndex } = coverage(frame, stage.proj, stage.resolution, settings.ringKm);
+      setFollow(null);
+      stage.resetView();
+      stage.setRing(ringKm);
+      stage.zoomTo(zoomIndex);
+      store.set({ ringKm, zoomIndex });
+      chrome.syncControls(settings);
+      chrome.setStatus(statusOf());
+    },
     screenshot: () => exportPng({
       canvas,
       resolution: stage.resolution,
       airport: store.get().airport,
       ringKm: store.get().ringKm,
-      feed: store.get().feed,
+      feed: pausedFeed || settings.feed,
     }),
     toggleFullscreen: () => {
       if (!document.fullscreenElement) {
@@ -134,7 +119,6 @@ async function boot() {
       }
     },
     setPanelOpen: (open) => {
-      store.set({ panelOpen: open });
       chrome.setPanelOpen(open);
       requestAnimationFrame(() => handleResize());
     },
@@ -164,14 +148,23 @@ async function boot() {
     },
     saveRelay: (url) => {
       store.set({ relayUrl: url });
-      chrome.syncControls(store.get());
+      clearFrame();
       pipeline.notifyConfigChanged();
     },
+    focusTarget: (hex) => {
+      const item = frame.find((f) => f.hex === hex);
+      if (!item) return;
+      stage.focusOn(item.lat, item.lon);
+      store.set({ zoomIndex: stage.view.zoomIndex });
+      chrome.setStatus(statusOf());
+      setSelected(hex);
+    },
+    toggleFollow: () => setFollow(followHex ? null : selectedHex),
     getRelayUrl: () => store.get().relayUrl,
     getFollow: () => followHex,
     setFollow: (hex) => setFollow(hex),
     setSelected: (hex) => setSelected(hex),
-    hover: (x, y, clientX, clientY) => {
+    hover: (x, y) => {
       const item = stage.pick(x, y, frame, 14);
       const next = item ? item.hex : null;
       if (next !== hoverHex) {
@@ -199,37 +192,57 @@ async function boot() {
     isPickerOpen: () => picker.isOpen(),
   });
 
-  $('unfollowBtn').addEventListener('click', () => setFollow(null));
-
   /* ── 选择 / 跟随 ── */
   function setSelected(hex) {
+    if (hex !== followHex) setFollow(null);
     selectedHex = hex;
     store.set({ selectedHex: hex }, { silent: true });
     if (!hex) hoverHex = null;
+    if (hex && !settings.panelOpen) actions.setPanelOpen(true);
+    card.update(frame.find((f) => f.hex === hex)?.plane, { airport: settings.airport, followHex });
+    if (hex) card.reveal();
+    else card.setNearby(frame, settings.airport);
   }
 
   function setFollow(hex) {
+    if (hex && hex !== followHex) {
+      const target = frame.find((f) => f.hex === hex);
+      if (!target) return;
+      stage.focusOn(target.lat, target.lon);
+      store.set({ zoomIndex: stage.view.zoomIndex });
+    }
     followHex = hex;
     store.set({ followHex: hex }, { silent: true });
     card.setFollowVisible(!!hex);
   }
 
-  /* ── 机场切换 ── */
-  async function selectAirport(ap) {
-    store.set({ airportIcao: ap.icao });
-    store.set({ airport: ap }, { silent: true });
+  /** 机场和数据源切换时立即清空旧画面。若正在暂停，只接收新场景的第一帧。 */
+  function clearFrame() {
+    frame = [];
+    pausedFeed = null;
     setSelected(null);
-    setFollow(null);
+    chrome.setStats(computeStats(frame));
+    canvas.style.cursor = '';
+  }
+
+  // 地景与航班并行加载。先画机场和距离环，慢请求只允许补当前机场的底图。
+  async function showMap(ap) {
+    const version = ++airportVersion;
+    stage.setAirport(ap, { COASTLINE: [], URBAN: [], LAKES: [] });
     chrome.setAirport(ap);
-    chrome.setBoot('正在载入地景数据…', 40);
+    try {
+      const shapes = await loadShapes(ap.icao);
+      if (version === airportVersion && shapes) stage.setAirport(ap, shapes, shapes.CLIP_DEG);
+    } catch {
+      if (version === airportVersion) chrome.setMapError();
+    }
+  }
 
-    const mod = await loadShapes(ap.icao);
-    const shapes = mod
-      ? { COASTLINE: mod.COASTLINE, URBAN: mod.URBAN, LAKES: mod.LAKES }
-      : { COASTLINE: [], URBAN: [], LAKES: [] };
-
-    // 把地景裁剪半径一并交给舞台，它据此限制平移范围（拖不到无数据区）
-    stage.setAirport(ap, shapes, mod && mod.CLIP_DEG);
+  function selectAirport(ap) {
+    if (ap === settings.airport) return;
+    store.set({ airportIcao: ap.icao, airport: ap });
+    clearFrame();
+    showMap(ap);
     pipeline.setAirport();
     chrome.setStatus(statusOf());
   }
@@ -238,7 +251,9 @@ async function boot() {
   function statusOf() {
     const s = store.get();
     return {
-      feed: s.feed,
+      feed: pausedFeed || s.feed,
+      visible: coverage(frame, stage.proj, stage.resolution, settings.ringKm).visible,
+      count: frame.length,
       view: stage.view,
       resolution: stage.resolution,
       fps,
@@ -261,11 +276,11 @@ async function boot() {
 
   /* ── 主循环 ── */
   let last = performance.now();
+  let lastPaint = last;
   let acc = 0;
-  let rafId = 0;
 
   function loop(now) {
-    rafId = requestAnimationFrame(loop);
+    requestAnimationFrame(loop);
     const rawDt = now - last;
     last = now;
 
@@ -275,39 +290,45 @@ async function boot() {
     const targetFps = paused ? PERF.fpsIdle : PERF.fpsActive;
     const interval = 1000 / targetFps;
     acc += Math.min(200, rawDt);
-    if (acc < interval) return;
-    const step = acc;
-    acc = 0;
+    if (acc < interval - 0.1) return;
+    const step = Math.max(1, Math.min(200, now - lastPaint));
+    lastPaint = now;
+    acc = Math.max(0, acc - interval) % interval;
 
     const dtSec = Math.min(0.5, step / 1000);
     fps += (1000 / step - fps) * 0.08;
 
     // 暂停时不推进外推 —— 画面必须真的静止，而不是慢慢漂
-    if (!paused) frame = pipeline.update(dtSec);
+    if (!paused || !pausedFeed || (!frame.length && settings.feed.count)) {
+      frame = pipeline.update(dtSec);
+      if (paused) pausedFeed = settings.feed;
+    }
 
     // 跟随：把镜头平滑推向目标
-    if (followHex) {
+    if (followHex && !paused) {
       const item = frame.find((f) => f.hex === followHex);
-      if (item) stage.centerOn(item.lat, item.lon, true);
+      if (item) stage.centerOn(item.lat, item.lon, !reducedMotion.matches);
       else setFollow(null); // 目标已消失
     }
 
     const selected = selectedHex ? frame.find((f) => f.hex === selectedHex) : null;
 
+    if (!selected && selectedHex) setSelected(null);
+
     stage.render(frame, {
       now,
       dtMs: step,
-      feed: store.get().feed,
-      selectedHex: selectedHex,
+      feed: pausedFeed || settings.feed,
+      selectedHex,
       hoverHex,
       paused,
+      reducedMotion: reducedMotion.matches,
     });
 
     // 信息卡与统计按低频更新，避免每帧改 DOM
     card.update(selected ? selected.plane : null, {
       airport: store.get().airport,
       followHex,
-      now,
     });
 
     statsAcc += step;
@@ -315,6 +336,7 @@ async function boot() {
       statsAcc = 0;
       const s = computeStats(frame);
       chrome.setStats(s);
+      if (!selected && settings.panelOpen) card.setNearby(frame, settings.airport);
       store.patch('stats', s);
       chrome.setStatus(statusOf());
     }
@@ -324,54 +346,30 @@ async function boot() {
   document.addEventListener('visibilitychange', () => {
     pipeline.setVisible(!document.hidden);
     if (!document.hidden) {
-      last = performance.now();
+      lastPaint = last = performance.now();
       acc = 0;
     }
   });
 
   document.addEventListener('fullscreenchange', () => setTimeout(handleResize, 80));
 
-  /**
-   * store 广播适配。
-   * 数据管线每帧都会 patch feed，若不设防就会每帧重写一次侧栏 DOM，
-   * 这里用一个便宜的指纹把重复广播挡在 DOM 之外。
-   */
-  let lastFeedKey = '';
   store.subscribe((s, changed) => {
     if (changed.includes('relayUrl')) chrome.syncControls(s);
-    if (!changed.includes('feed')) return;
-    const f = s.feed;
-    const key = `${f.state}|${f.sourceId}|${f.count}|${Math.round((f.fetchedAt || 0) / 1000)}|${f.lastError || ''}|${(f.trail || []).map((t) => t.state).join(',')}`;
-    if (key === lastFeedKey) return;
-    lastFeedKey = key;
-    chrome.setFeed(f);
+    if (changed.includes('feed')) chrome.setFeed(s.feed);
   });
 
-  /* ── 启动 ── */
-  // 小屏默认收起侧栏：面板在窄屏会占掉 42dvh，把雷达屏挤成一条缝。
-  // 这里不改用户偏好（不写 store），只在首次渲染时决定面板的展开状态。
-  chrome.setAirport(airport);
-  const narrow = window.matchMedia('(max-width: 940px)').matches;
-  chrome.setPanelOpen(narrow ? false : store.get().panelOpen);
-  chrome.setCrtEnabled(store.get().crt);
-  chrome.syncControls(store.get());
-  chrome.setFeed(store.get().feed);
-  chrome.setBoot('正在初始化扫描阵列…', 8);
-
+  chrome.setPanelOpen(!narrow.matches);
+  narrow.addEventListener('change', () => actions.setPanelOpen(!narrow.matches));
+  chrome.setCrtEnabled(settings.crt);
+  chrome.syncControls(settings);
+  chrome.setFeed(settings.feed);
   handleResize();
-  chrome.setBoot('正在载入地景数据…', 30);
-
-  const shapesMod = await loadShapes(airport.icao);
-  const shapes = shapesMod
-    ? { COASTLINE: shapesMod.COASTLINE, URBAN: shapesMod.URBAN, LAKES: shapesMod.LAKES }
-    : { COASTLINE: [], URBAN: [], LAKES: [] };
-  stage.setAirport(airport, shapes, shapesMod && shapesMod.CLIP_DEG);
+  showMap(airport);
   chrome.setBoot('正在接入空域数据…', 62);
-
+  requestAnimationFrame(loop);
   await pipeline.start();
   chrome.setBoot(pipeline.getMode() === 'down' ? '空域数据不可用 · 界面将持续自动重试' : '雷达就位', 100);
 
-  requestAnimationFrame(loop);
   setTimeout(() => {
     chrome.hideBoot();
     booted = true;

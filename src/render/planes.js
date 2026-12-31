@@ -14,7 +14,7 @@
  * 非绿颜色只承担真实状态语义，不做装饰。
  */
 
-import { PAL, PERF } from '../config.js';
+import { PAL, PERF, VIEW } from '../config.js';
 import { phaseColorKey, isAirborne } from '../data/phases.js';
 import { bearingDeg } from '../core/geo.js';
 
@@ -170,6 +170,25 @@ export function cullByDistance(frame, proj, limit) {
   return out;
 }
 
+/** 以机场为中心，让可绘制的目标落入屏幕，并给图标和 HUD 留出余量。 */
+export function coverage(frame, proj, { w, h }, ringKm) {
+  let visible = 0;
+  let required = VIEW.minKmPerPx;
+  for (const f of cullByDistance(frame, proj, PERF.hardCutoff)) {
+    const p = proj.project(f.lat, f.lon);
+    const x = proj.cx + p.x / proj.kmPerPx;
+    const y = proj.cy - p.y / proj.kmPerPx;
+    if (x >= 0 && x < w && y >= 0 && y < h) visible++;
+    required = Math.max(required, Math.abs(p.x) / Math.max(1, w / 2 - 12),
+      Math.abs(p.y) / Math.max(1, h / 2 - 28));
+  }
+  const half = Math.max(20, Math.min(w, h) / 2 * VIEW.fitFill);
+  const ring = VIEW.rings.find((r) => r >= ringKm && r / half / VIEW.zoomMults[0] >= required)
+    ?? VIEW.rings.at(-1);
+  const zoomIndex = Math.max(0, VIEW.zoomMults.findLastIndex((m) => ring / half / m >= required));
+  return { visible, ringKm: ring, zoomIndex };
+}
+
 /** 统计聚合：架数、空中/地面、最高、最快、最忙航向 */
 export function computeStats(frame) {
   let air = 0;
@@ -188,7 +207,7 @@ export function computeStats(frame) {
     }
     if (pl.gsKt != null && (fastestKt === null || pl.gsKt > fastestKt)) fastestKt = pl.gsKt;
     if (!pl.onGround && pl.has && pl.has.track) {
-      hdgBuckets[Math.floor((((pl.trackDeg || 0) % 360) + 360) % 360 / 45) % 8]++;
+      hdgBuckets[Math.round(((pl.trackDeg % 360) + 360) % 360 / 45) % 8]++;
     }
   }
 

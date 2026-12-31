@@ -19,6 +19,7 @@
 
 import { TRAIL } from '../config.js';
 import { destination, distKm } from '../core/geo.js';
+import { ktToKmPerSec } from '../data/units.js';
 
 /** 外推上限（秒）：超过这个时长就不再往前推 */
 const MAX_EXTRAPOLATE_S = 25;
@@ -53,11 +54,40 @@ export class Tracker {
     /** @type {Map<string, object>} */
     this.entries = new Map();
     this.startedAt = 0;
+    this.snapshot = null;
   }
 
   reset() {
     this.entries.clear();
     this.startedAt = 0;
+    this.snapshot = null;
+  }
+
+  /**
+   * 一份快照是一个完整时刻的空域。只有新观测才能增加尾迹点。
+   * receivedAt 仅用于中断回收，不能用作观测时间或重新启动外推。
+   */
+  ingestSnapshot(planes, fetchedAt, receivedAt) {
+    const prev = this.snapshot;
+    if (prev && fetchedAt <= prev.fetchedAt) {
+      prev.receivedAt = receivedAt;
+      return;
+    }
+    this.entries.clear();
+    const items = new Map();
+    const earliest = fetchedAt - this.sampleMs * this.maxPoints;
+    for (const plane of planes) {
+      const { hex, lat, lon, altFt } = plane;
+      const old = prev?.items.get(hex);
+      const continuous = old && prev.fetchedAt > earliest
+        && !looksTeleported(old, plane, fetchedAt - prev.fetchedAt);
+      const trail = continuous ? old.trail.filter((p) => p.t > earliest) : [];
+      trail.push({ t: fetchedAt, lat, lon, alt: altFt });
+      if (trail.length > this.maxPoints) trail.shift();
+      items.set(hex, { hex, plane, lat, lon, altFt, stale: false, trail });
+    }
+    // 静态画面可直接复用，省去每帧外推、采样和重建所有条目。
+    this.snapshot = { fetchedAt, receivedAt, items, frame: [...items.values()] };
   }
 
   /**
@@ -66,6 +96,7 @@ export class Tracker {
    * @param {number} now 毫秒时间戳
    */
   ingest(planes, now) {
+    if (this.snapshot) this.reset();
     if (!this.startedAt) this.startedAt = now;
     const seen = new Set();
 
@@ -106,6 +137,10 @@ export class Tracker {
    * @returns {Array<object>} 渲染条目 [{ plane, lat, lon, altFt, stale, trail }]
    */
   frame(now, dtSec) {
+    if (this.snapshot) {
+      if (now - this.snapshot.receivedAt <= DROP_AFTER_MS) return this.snapshot.frame;
+      this.reset();
+    }
     // 回收在这里也要做一次，不能只依赖 ingest。
     // 若上游断流，ingest 就再也不会被调用 —— 那样旧目标会永远留在屏幕上
     // 变成「幽灵航班」，标注为陈旧但一直在外推飞行，看起来像数据还在。
@@ -145,9 +180,9 @@ export class Tracker {
         // 外推段：沿航向按地速前进
         const sec = Math.min(since / 1000, MAX_EXTRAPOLATE_S);
         const gs = p.gsKt || 0;
-        if (gs > 0.5) {
-          const km = (gs * 1.852 / 3600) * sec;
-          const next = destination(p.lat, p.lon, p.trackDeg || 0, km);
+        if (gs > 0.5 && p.has?.track !== false && Number.isFinite(p.trackDeg)) {
+          const km = ktToKmPerSec(gs) * sec;
+          const next = destination(p.lat, p.lon, p.trackDeg, km);
           tLat = next.lat;
           tLon = next.lon;
         }
@@ -190,12 +225,12 @@ export class Tracker {
   /** 轨迹点总数（内存与性能自检用） */
   trailPointCount() {
     let n = 0;
-    for (const e of this.entries.values()) n += e.trail.length;
+    for (const e of (this.snapshot?.items || this.entries).values()) n += e.trail.length;
     return n;
   }
 
   size() {
-    return this.entries.size;
+    return this.snapshot?.frame.length ?? this.entries.size;
   }
 }
 

@@ -24,8 +24,6 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
   let pointerId = null;
   let lastX = 0;
   let lastY = 0;
-  let downX = 0;
-  let downY = 0;
   let moved = 0;
   let lastTapAt = 0;
   let lastTapHex = null;
@@ -47,13 +45,11 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
   }
 
   canvas.addEventListener('pointerdown', (e) => {
-    if (e.button === 2) return; // 右键留给「取消跟随」
+    if (e.button !== 0 || dragging) return;
     dragging = true;
     pointerId = e.pointerId;
     lastX = e.clientX;
     lastY = e.clientY;
-    downX = e.clientX;
-    downY = e.clientY;
     moved = 0;
     longPressed = false;
     clearHold();
@@ -125,6 +121,7 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
 
   canvas.addEventListener('pointerup', endDrag);
   canvas.addEventListener('pointercancel', (e) => {
+    if (e.pointerId !== pointerId) return;
     dragging = false;
     pointerId = null;
     clearHold();
@@ -152,9 +149,10 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
 
   /* ── 键盘 ── */
   window.addEventListener('keydown', (e) => {
-    // 输入框内不劫持键盘
+    if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || isPickerOpen()) return;
     const t = e.target;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    if (e.key === ' ' && (e.repeat || t?.closest('button, summary'))) return;
 
     switch (e.key) {
       case ' ':
@@ -175,7 +173,6 @@ export function bindInputs({ canvas, stage, actions, isPickerOpen }) {
         actions.screenshot();
         break;
       case 'Escape':
-        if (isPickerOpen()) return; // 选择器自己有 Esc 处理
         actions.setFollow(null);
         actions.setSelected(null);
         break;

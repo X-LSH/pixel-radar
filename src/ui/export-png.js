@@ -34,30 +34,35 @@ export function exportPng({ canvas, resolution, airport, ringKm, feed }) {
   ctx.fillStyle = '#25292d';
   ctx.fillRect(0, h * OUT_SCALE, out.width, 1);
 
-  const fontSize = 13 * OUT_SCALE / 3;
-  const pad = PAD * OUT_SCALE / 3;
-  ctx.font = `${fontSize}px ui-monospace, Consolas, monospace`;
+  const pad = PAD;
+  const width = out.width - 2 * pad;
+  ctx.font = '13px ui-monospace, Consolas, monospace';
   ctx.textBaseline = 'middle';
   const midY = h * OUT_SCALE + footerPx / 2;
-
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#7fff7f';
-  ctx.fillText(`${airport.icao} / ${airport.iata}`, pad, midY);
-
-  ctx.fillStyle = '#d9d5ce';
-  ctx.fillText(`${airport.cn} · ${airport.en}`, pad + 76 * OUT_SCALE / 3, midY);
-
   const srcName = feed.state === 'down' ? '数据中断'
-    : feed.state === 'snapshot' ? '静态快照' : '实时 ADS-B';
+    : feed.state === 'snapshot' ? '静态快照' : feed.state === 'live' ? '实时 ADS-B' : '正在接入';
 
-  const d = new Date();
   const two = (n) => String(n).padStart(2, '0');
-  const stamp = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} `
+  const formatTime = (d) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} `
     + `${two(d.getHours())}:${two(d.getMinutes())}`;
+  const stamp = formatTime(new Date());
+  const when = feed.fetchedAt ? `观测 ${formatTime(new Date(feed.fetchedAt))}` : `导出 ${stamp}`;
 
-  ctx.textAlign = 'right';
+  // 窄屏或大像素档位下分行布局，避免英文机场名与时间戳叠在一起。
+  const code = `${airport.icao} / ${airport.iata}`;
+  const fullName = `${airport.cn} · ${airport.en}`;
+  const info = `${srcName} · ${ringKm}km 量程 · ${when}`;
+  const nameX = pad + ctx.measureText(code).width + 14;
+  const name = nameX + ctx.measureText(fullName).width <= out.width - pad ? fullName : airport.cn;
+  const stack = nameX + ctx.measureText(name).width + 20 + ctx.measureText(info).width > out.width - pad;
+  const titleY = stack ? midY - 13 : midY;
+  ctx.fillStyle = '#7fff7f';
+  ctx.fillText(code, pad, titleY);
+  ctx.fillStyle = '#d9d5ce';
+  ctx.fillText(name, nameX, titleY, Math.max(1, out.width - pad - nameX));
+  ctx.textAlign = stack ? 'left' : 'right';
   ctx.fillStyle = '#989ea3';
-  ctx.fillText(`${srcName} · ${ringKm}km 量程 · ${stamp}`, out.width - pad, midY);
+  ctx.fillText(info, stack ? pad : out.width - pad, stack ? midY + 13 : midY, width);
 
   /* ── 下载 ── */
   out.toBlob((blob) => {

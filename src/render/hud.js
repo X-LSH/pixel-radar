@@ -11,7 +11,7 @@
  */
 
 import { PAL } from '../config.js';
-import { drawText, drawTextRight, measure, GLYPH_H } from './bitfont.js';
+import { drawText, drawTextRight, measure, ADVANCE, GLYPH_H } from './bitfont.js';
 import { PHASES, altText, vsArrow } from '../data/phases.js';
 
 const PAD = 6;
@@ -33,24 +33,31 @@ export function drawHud(ctx, o) {
   ctx.imageSmoothingEnabled = false;
 
   /* ── 左上：机场标识 ── */
-  const l1 = `${airport.icao}  ${airport.iata}`;
+  const compact = w < 146;
+  const l1 = compact ? airport.icao : `${airport.icao}  ${airport.iata}`;
   drawText(ctx, l1, PAD, PAD, PAL.hud, { shadow: PAL.ink });
-  const name = truncate(airport.en, 22);
-  drawText(ctx, name, PAD, PAD + LINE, PAL.hudDim, { shadow: PAL.ink });
 
   /* ── 右上：数据源徽标 + 目标数 ── */
-  const src = sourceBadge(feed, frameCount);
-  drawTextRight(ctx, src.text, w - PAD, PAD, src.color, { shadow: PAL.ink });
-  drawTextRight(ctx, `TGT ${String(frameCount).padStart(3, '0')}`, w - PAD, PAD + LINE, PAL.hudDim, { shadow: PAL.ink });
+  const src = sourceBadge(feed);
+  const total = `TGT ${String(frameCount).padStart(3, '0')}`;
+  const nameLen = Math.min(22, Math.floor((w - PAD * 3 - measure(total)) / ADVANCE));
+  if (nameLen >= 6 && h >= 80) {
+    drawText(ctx, truncate(airport.en, nameLen), PAD, PAD + LINE, PAL.hudDim, { shadow: PAL.ink });
+  }
+  if (w >= 96) {
+    drawTextRight(ctx, compact ? src.short : src.text, w - PAD, PAD, src.color, { shadow: PAL.ink });
+  }
+  if (h >= 80) drawTextRight(ctx, total, w - PAD, PAD + LINE, PAL.hudDim, { shadow: PAL.ink });
 
   /* ── 左下：比例尺 ── */
-  drawScaleBar(ctx, proj, PAD, h - PAD - 4);
+  if (h >= 80) drawScaleBar(ctx, proj, PAD, h - PAD - 4, w / 2 - 2 * PAD);
 
   /* ── 右下：只放扫描状态 ──
    * 量程已经被「距离环标签 + 侧栏」表达过两次，再在屏角重复第三次
    * 只会增加噪音（实测三个 5KM 文本同框，读起来很乱）。 */
-  const stateText = paused ? 'HOLD' : `${String(Math.round(sweep.getAngle())).padStart(3, '0')}DEG`;
-  drawTextRight(ctx, stateText, w - PAD, h - PAD - GLYPH_H, paused ? PAL.selected : PAL.hudDim, { shadow: PAL.ink });
+  const stateText = paused ? 'HOLD' : sweep.isEnabled()
+    ? `${String(Math.round(sweep.getAngle()) % 360).padStart(3, '0')}DEG` : 'OFF';
+  if (w >= 96) drawTextRight(ctx, stateText, w - PAD, h - PAD - GLYPH_H, paused ? PAL.selected : PAL.hudDim, { shadow: PAL.ink });
 
   /* ── 暂停时全屏加一层轻压暗，给出明确的「不在跑」信号 ── */
   if (paused) {
@@ -60,7 +67,7 @@ export function drawHud(ctx, o) {
   }
 
   /* ── 四边方位（顶部与左侧各标一个 N，避免遮挡） ── */
-  drawText(ctx, 'N', Math.round(w / 2) - 2, PAD, PAL.compass, { shadow: PAL.ink });
+  if (w >= 96) drawText(ctx, 'N', Math.round(w / 2) - 2, PAD, PAL.compass, { shadow: PAL.ink });
   drawText(ctx, 'E', w - PAD - measure('E'), Math.round(h / 2) - 3, PAL.compass, { shadow: PAL.ink });
   drawText(ctx, 'S', Math.round(w / 2) - 2, h - PAD - GLYPH_H, PAL.compass, { shadow: PAL.ink });
   drawText(ctx, 'W', PAD, Math.round(h / 2) - 3, PAL.compass, { shadow: PAL.ink });
@@ -74,20 +81,21 @@ export function drawHud(ctx, o) {
 }
 
 /** 数据源徽标 */
-function sourceBadge(feed, count) {
-  if (feed.state === 'snapshot') return { text: 'SNAPSHOT', color: PAL.hudHot };
-  if (feed.state === 'live') return { text: 'LIVE ADS-B', color: PAL.hud };
-  if (feed.state === 'down') return { text: 'NO FEED', color: PAL.descent };
-  return { text: 'CONNECTING', color: PAL.hudDim };
+function sourceBadge(feed) {
+  if (feed.state === 'snapshot') return { text: 'SNAPSHOT', short: 'SNAP', color: PAL.hudHot };
+  if (feed.state === 'live') return { text: 'LIVE ADS-B', short: 'LIVE', color: PAL.hud };
+  if (feed.state === 'down') return { text: 'NO FEED', short: 'DOWN', color: PAL.descent };
+  return { text: 'CONNECTING', short: 'WAIT', color: PAL.hudDim };
 }
 
 /** 比例尺：一根带端刺的线段 + 公里标注 */
-function drawScaleBar(ctx, proj, x, bottomY) {
-  const targetPx = 72;
-  let step = SCALE_STEPS[0];
+function drawScaleBar(ctx, proj, x, bottomY, maxPx) {
+  if (maxPx < measure('200 KM')) return;
+  let step = 0;
   for (const s of SCALE_STEPS) {
+    if (s / proj.kmPerPx > maxPx) break;
     step = s;
-    if (s / proj.kmPerPx >= targetPx) break;
+    if (s / proj.kmPerPx >= 72) break;
   }
   const lenPx = Math.round(step / proj.kmPerPx);
   if (lenPx < 12 || lenPx > 260) return;
@@ -135,6 +143,33 @@ function drawFocusCorners(ctx, w, h, color) {
  * 给 200 架飞机全部打标签等于没有标签。
  * ================================================================ */
 
+/** 空域稀疏时给空中目标标注呼号。预留图标和已绘文字的位置，密集时只显示交互标签。 */
+function drawCallsigns(ctx, frame, proj, w, h) {
+  if (frame.length > 32 || w < 130 || h < 100) return;
+  const points = [];
+  for (const item of frame) {
+    const { x, y } = proj.toPixel(item.lat, item.lon);
+    if (x >= 0 && x < w && y >= 0 && y < h) points.push({ x, y, plane: item.plane });
+  }
+  const occupied = points.map(({ x, y }) => ({ x: x - 8, y: y - 8, w: 16, h: 18 }));
+  let left = Math.min(6, Math.floor(w * h / 18000) + 1);
+  for (const p of points) {
+    if (p.plane.onGround || !p.plane.callsign) continue;
+    const text = truncate(p.plane.callsign, 8);
+    const width = measure(text);
+    const y = Math.round(p.y) - 4;
+    if (y < 30 || y > h - 34) continue;
+    for (const x of [Math.round(p.x) + 11, Math.round(p.x) - width - 11]) {
+      if (x < PAD || x + width > w - PAD) continue;
+      if (occupied.some((r) => x < r.x + r.w && x + width > r.x && y < r.y + r.h && y + GLYPH_H > r.y)) continue;
+      drawText(ctx, text, x, y, PAL.hud, { shadow: PAL.ink, alpha: 0.8 });
+      occupied.push({ x: x - 4, y: y - 3, w: width + 8, h: GLYPH_H + 6 });
+      if (--left === 0) return;
+      break;
+    }
+  }
+}
+
 export function drawPlaneLabels(ctx, frame, proj, opts = {}) {
   if (opts.enabled === false) return;
   const selectedHex = opts.selectedHex;
@@ -142,18 +177,23 @@ export function drawPlaneLabels(ctx, frame, proj, opts = {}) {
 
   ctx.save();
   ctx.imageSmoothingEnabled = false;
+  if (!selectedHex && !hoverHex) drawCallsigns(ctx, frame, proj, opts.w, opts.h);
 
   for (const item of frame) {
     const isSel = item.hex === selectedHex || item.hex === hoverHex;
     if (!isSel) continue;
     const p = proj.toPixel(item.lat, item.lon);
     const plane = item.plane;
+    const w = opts.w || 480;
+    const h = opts.h || 360;
+    if (p.x < 0 || p.x >= w || p.y < 0 || p.y >= h) continue;
 
     const tag = plane.callsign || plane.hex.toUpperCase();
     const alt = altText(plane.altFt, plane.altIsGeom);
     const arrow = vsArrow(plane.vsFpm);
-    const line1 = tag;
-    const line2 = `${alt}${arrow ? ` ${arrow}` : ''}`;
+    const chars = Math.max(1, Math.floor((w - 14) / ADVANCE));
+    const line1 = truncate(tag, chars);
+    const line2 = truncate(`${alt}${arrow ? ` ${arrow}` : ''}`, chars);
 
     // 标签放在目标右上方；靠近右边界时翻到左侧
     const w1 = measure(line1);
@@ -162,10 +202,11 @@ export function drawPlaneLabels(ctx, frame, proj, opts = {}) {
     const boxH = GLYPH_H * 2 + 7;
     let bx = Math.round(p.x) + 9;
     let by = Math.round(p.y) - boxH - 4;
-    const w = opts.w || 480;
-    const h = opts.h || 360;
     if (bx + boxW > w - 4) bx = Math.round(p.x) - 9 - boxW;
-    if (by < 4) by = Math.round(p.y) + 9;
+    const edge = h >= 92 ? 26 : 4;
+    if (by < edge) by = Math.round(p.y) + 9;
+    bx = Math.max(4, Math.min(w - boxW - 4, bx));
+    by = Math.max(edge, Math.min(h - edge - boxH, by));
 
     // 底板：半透明黑 + 1px 描边，保证任何底图上都读得清
     ctx.fillStyle = 'rgba(4,8,4,0.78)';

@@ -15,6 +15,7 @@
  *  · 页面隐藏时降频，这不是省流量，而是不打扰后台标签页。
  */
 
+import { nmToKm } from './units.js';
 import { POLL } from '../config.js';
 import { normalizePlane } from './normalize.js';
 import {
@@ -23,7 +24,7 @@ import {
 } from './sources.js';
 import { Tracker } from '../state/tracker.js';
 
-/** 初始探测的预算：超时即先报「数据中断」，别让用户对着启动幕发呆 */
+/** 启动幕最多等待 6 秒，慢镜像在自身的超时范围内仍可成功 */
 const BOOT_BUDGET_MS = 6000;
 /** 数据中断态重试整条链的阶梯：起步 5s、每败一阶翻倍、60s 封顶、成功即复位 */
 const CHAIN_RETRY_INITIAL_MS = 5000;
@@ -40,103 +41,34 @@ export function createPipeline({
   let cursor = 0;
   let mode = 'boot'; // boot | relay | snapshot | direct | opensky | down
   let timer = null;
-  let pollAbort = null;
-  let consecutiveFails = 0;
-  let visible = true;
+  let active = null;
   let running = false;
-  let chainRetryAt = 0;
+  let visible = true;
+  let consecutiveFails = 0;
   let retryDelay = CHAIN_RETRY_INITIAL_MS;
-  let bootedAt = 0;
+  let chainRetryAt = 0;
   let lastSuccessAt = 0;
   let lastObservationAt = 0;
-  let sourceId = '';
-  let noteText = '';
   let lastError = null;
-  /** 上次广播出去的架数，用于抑制无意义的逐帧广播 */
-  let lastCount = -1;
+  let sourceId = '';
+  let note = '';
 
-  /* ------------------------------------------------------------
-   * 源链构建
-   * ------------------------------------------------------------ */
   function buildSources() {
     return [
       relaySource(getRelayUrl),
-      snapshotSource(() => (getSnapshotConfig ? getSnapshotConfig() : { repo: '', branch: 'data' })),
+      snapshotSource(() => getSnapshotConfig?.() || {}),
       directSource(),
       openSkySource(),
     ];
   }
 
-  /** 把探测轨迹写回 store，供侧栏链路可视化 */
   function publishTrail() {
     const trail = sources.map((s, i) => {
-      let state = 'idle';
-      if (i < cursor) state = 'fail';
-      else if (i === cursor) state = 'active';
-      else state = 'idle';
-      if (s.id === 'relay' && !s.available()) state = 'skip';
+      let state = i < cursor ? 'fail' : i === cursor ? 'active' : 'idle';
+      if (!s.available()) state = 'skip';
       return { id: s.id, label: s.label, state };
     });
     store.patch('feed', { trail });
-  }
-
-  function publishFeed(patchObj) {
-    store.patch('feed', patchObj);
-  }
-
-  /* ------------------------------------------------------------
-   * 单次拉取
-   * ------------------------------------------------------------ */
-  async function pullOnce(ctx) {
-    pollAbort = new AbortController();
-    const res = await sources[cursor].run(ctx, pollAbort.signal);
-
-    const planes = [];
-    for (const raw of res.records) {
-      const p = normalizePlane(raw, res.sourceId);
-      if (p) planes.push(p);
-    }
-
-    /**
-     * 空结果按「无数据」处理，继续沿链条降级。
-     * 依据实测：上游在某些空域确实没有接收覆盖（返回 total:0 且非限流），
-     * 若把它当成一次成功，用户看到的会是一块完全空白的雷达屏。
-     * 规格要求「保证视觉不空」，因此这里主动降级，由界面明确标注来源。
-     */
-    if (!planes.length) {
-      throw new FetchError('该空域暂无数据（上游无接收覆盖）', 'empty');
-    }
-
-    lastSuccessAt = Date.now();
-    lastObservationAt = lastSuccessAt;
-    // 观测时刻：信息卡的「最后更新」以此为准，而不是页面渲染时刻。
-    // 必须在 lastSuccessAt 更新**之后**再写 —— 若在归一化循环里写入，
-    // 每个观测带的都是上一轮的时间戳，「最后更新」会凭空多一个轮询周期的误差。
-    for (const p of planes) p.obsAt = lastSuccessAt;
-    sourceId = res.sourceId;
-    noteText = res.note || '';
-
-    // 观测写入追踪器 —— 只写观测，不写外推结果
-    tracker.ingest(planes, lastSuccessAt);
-
-    const feedState = cursor === 0 ? 'live' : cursor === 1 ? 'snapshot' : 'live';
-    mode = sources[cursor].id;
-    consecutiveFails = 0;
-    retryDelay = CHAIN_RETRY_INITIAL_MS;
-    lastCount = planes.length;
-
-    publishFeed({
-      state: feedState,
-      label: labelOf(feedState),
-      detail: `${res.records.length} 条原始记录`,
-      sourceId,
-      fetchedAt: res.fetchedAt || lastSuccessAt,
-      count: planes.length,
-      lastError: null,
-    });
-    publishTrail();
-
-    return planes.length;
   }
 
   function labelOf(state) {
@@ -148,250 +80,209 @@ export function createPipeline({
     }
   }
 
-  /* ------------------------------------------------------------
-   * 降级
-   * ------------------------------------------------------------ */
-  function downgrade(reason) {
-    lastError = reason;
-    consecutiveFails++;
-    if (consecutiveFails < FAILS_BEFORE_DOWNGRADE) return;
-
-    consecutiveFails = 0;
-    cursor++;
-    publishTrail();
-
-    if (cursor >= sources.length) enterDown(reason);
-  }
-
-  /**
-   * 从中断态恢复：从头走完整条链，任一源成功即收口，全部失败才抛最后一次错误。
-   * 绝不能只试 cursor=0 —— 未配置的中继会立即抛错（`未配置中继地址`），
-   * 单步重试将永远卡在第一环，上游恢复了也永远回不来。
-   */
-  async function walkChain(ctx) {
-    let last = null;
-    while (cursor < sources.length) {
-      try {
-        await pullOnce(ctx);
-        return;
-      } catch (e) {
-        last = e;
-        cursor++;
-        publishTrail();
-      }
-    }
-    throw last || new FetchError('全部上游不可用', 'exhausted');
-  }
-
-  /** 全部真实上游不可用 →「数据中断」：不造数（fetchedAt 保持真实年龄），屏上留最后真实观测并阶梯重试 */
-  function enterDown(reason) {
-    mode = 'down';
-    sourceId = '';
-    chainRetryAt = Date.now() + retryDelay;
-    retryDelay = Math.min(retryDelay * 2, CHAIN_RETRY_MAX_MS);
-    publishFeed({
-      state: 'down',
-      label: labelOf('down'),
-      detail: reason ? `上游不可用：${reason}` : '上游不可用',
-      sourceId: '—',
-      lastError: reason || null,
-    });
-    publishTrail();
-  }
-
-  /** 重建源链并从第一个源重试（换机场或配置变更时调用） */
-  function restartChain(immediate = false) {
-    sources = buildSources();
-    cursor = 0;
-    consecutiveFails = 0;
-    chainRetryAt = 0;
-    tracker.reset();
-    publishTrail();
-    if (immediate) scheduleNext(0);
-  }
-
-  /* ------------------------------------------------------------
-   * 调度
-   * ------------------------------------------------------------ */
-  function nextInterval() {
-    if (mode === 'down') return Math.max(0, chainRetryAt - Date.now());
-    if (!visible) return POLL.hiddenMs;
-    if (consecutiveFails > 0) {
-      const idx = Math.min(consecutiveFails, POLL.backoffMs.length) - 1;
-      return POLL.backoffMs[idx];
-    }
-    return POLL.visibleMs;
-  }
-
-  function scheduleNext(delay) {
-    if (!running) return;
-    clearTimeout(timer);
-    const d = delay == null ? nextInterval() : delay;
-    timer = setTimeout(tick, d);
-  }
-
-  async function tick() {
-    if (!running) return;
-    const now = Date.now();
-    const ctx = context();
-
-    // 数据中断态：按阶梯重试整条链，上游恢复即切回真实数据
-    if (mode === 'down') {
-      if (now >= chainRetryAt) {
-        sources = buildSources();
-        cursor = 0;
-        consecutiveFails = 0;
-        publishTrail();
-        try {
-          await walkChain(ctx);
-        } catch (e) {
-          enterDown(reasonOf(e));
-        }
-      }
-      scheduleNext();
-      return;
-    }
-
-    if (!ctx) return;
-
-    try {
-      await pullOnce(ctx);
-    } catch (e) {
-      const reason = reasonOf(e);
-      publishFeed({ lastError: reason });
-      downgrade(reason);
-      // 降级后若还有下一个源，立即再试一次，不要干等一个退避周期
-      if (mode !== 'down' && cursor < sources.length) {
-        scheduleNext(400);
-        return;
-      }
-    }
-    scheduleNext();
-  }
-
-  function reasonOf(e) {
-    if (e instanceof FetchError) return e.message;
-    return e && e.message ? e.message : '未知错误';
-  }
-
-  function context() {
+  function context(signal) {
     const airport = getAirport();
     if (!airport) return null;
     const nm = Math.max(10, Math.min(POLL.maxRadiusNm, Math.round(getRadiusNm())));
     return {
-      icao: airport.icao,
-      lat: airport.lat,
-      lon: airport.lon,
-      radiusNm: nm,
-      radiusKm: nm * 1.852,
+      icao: airport.icao, lat: airport.lat, lon: airport.lon,
+      radiusNm: nm, radiusKm: nmToKm(nm), signal,
     };
   }
 
-  /* ------------------------------------------------------------
-   * 对外接口
-   * ------------------------------------------------------------ */
+  /** 一轮只持有一个取消信号。即使上游忽略 abort，也必须在写状态前复核。 */
+  async function pullOnce(ctx) {
+    const source = sources[cursor];
+    const res = await source.run(ctx, ctx.signal);
+    if (ctx.signal.aborted) return;
 
-  /**
-   * 启动：用有限预算探测真实源，失败即报「数据中断」并按阶梯自动重试
-   * ——宁可诚实地中断，也绝不给用户看造出来的假目标。
-   */
-  async function start() {
-    running = true;
-    bootedAt = Date.now();
-    sources = buildSources();
-    cursor = 0;
-    publishTrail();
+    const isSnapshot = source.kind === 'static';
+    const receivedAt = Date.now();
+    const observedAt = res.fetchedAt;
+    const planes = [];
+    for (const raw of res.records) {
+      const p = normalizePlane(raw, res.sourceId);
+      if (!p) continue;
+      p.obsAt = observedAt;
+      planes.push(p);
+    }
+    if (!planes.length) throw new FetchError('该空域暂无可用目标', 'empty');
 
-    const ctx = context();
-    if (!ctx) {
-      enterDown('未选择机场');
-      return;
+    // 某个镜像可能退回更旧的缓存。位置、来源和更新时间必须一起保留。
+    const previous = tracker.snapshot;
+    if (isSnapshot) tracker.ingestSnapshot(planes, observedAt, receivedAt);
+    else tracker.ingest(planes, receivedAt);
+    if (!isSnapshot || !previous || observedAt > previous.fetchedAt) {
+      lastObservationAt = observedAt;
+      sourceId = res.sourceId;
+      note = res.note || '';
     }
 
-    const budget = new Promise((resolve) => setTimeout(() => resolve('timeout'), BOOT_BUDGET_MS));
-    /** 竞速结束标记：预算到点后不再理会仍在途中的探测，避免它事后改写状态 */
-    let settled = false;
-    const real = (async () => {
-      while (cursor < sources.length) {
-        if (settled) return 'cancelled';
+    const state = isSnapshot ? 'snapshot' : 'live';
+    lastSuccessAt = receivedAt;
+    mode = source.id;
+    consecutiveFails = 0;
+    retryDelay = CHAIN_RETRY_INITIAL_MS;
+    chainRetryAt = 0;
+    lastError = null;
+    store.patch('feed', {
+      state, label: labelOf(state), sourceId,
+      detail: `${tracker.size()} 个目标`,
+      fetchedAt: lastObservationAt,
+      count: tracker.size(),
+      lastError: null,
+    });
+  }
+
+  /** 启动、切换、降级与恢复共用同一条链，未配置的中继不发请求。 */
+  async function walkChain(ctx) {
+    let last = null;
+    while (cursor < sources.length && !ctx.signal.aborted) {
+      const source = sources[cursor];
+      if (source.available()) {
         try {
           await pullOnce(ctx);
-          return settled ? 'cancelled' : 'ok';
+          return;
         } catch (e) {
-          publishFeed({ lastError: reasonOf(e) });
-          cursor++;
-          publishTrail();
+          if (ctx.signal.aborted) return;
+          last = e;
         }
       }
-      return 'exhausted';
-    })();
-
-    const winner = await Promise.race([real, budget]);
-    settled = true;
-    if (winner === 'ok') {
-      mode = sources[Math.min(cursor, sources.length - 1)].id;
-    } else {
-      enterDown(winner === 'exhausted' ? '全部上游不可用' : '探测超时');
+      cursor++;
+      publishTrail();
     }
-    scheduleNext(mode === 'down' ? 0 : POLL.visibleMs);
+    if (!ctx.signal.aborted) throw last || new FetchError('全部上游不可用', 'exhausted');
+  }
+
+  function enterDown(reason) {
+    mode = 'down';
+    lastError = reason;
+    chainRetryAt = Date.now() + retryDelay;
+    retryDelay = Math.min(retryDelay * 2, CHAIN_RETRY_MAX_MS);
+    // 保留最后一份观测的真实时间，跟踪器负责断流后的回收。
+    store.patch('feed', {
+      state: 'down', label: labelOf('down'),
+      detail: `上游不可用：${reason}`,
+      sourceId: '—', lastError: reason,
+    });
+  }
+
+  function nextInterval() {
+    let delay = POLL.visibleMs;
+    if (mode === 'down') delay = Math.max(0, chainRetryAt - Date.now());
+    else if (consecutiveFails) delay = POLL.backoffMs[Math.min(consecutiveFails, POLL.backoffMs.length) - 1];
+    else if (mode === 'snapshot') delay = POLL.snapshotMs;
+    return visible ? delay : Math.max(delay, POLL.hiddenMs);
+  }
+
+  function scheduleNext(delay = nextInterval()) {
+    if (!running) return;
+    clearTimeout(timer);
+    timer = setTimeout(tick, delay);
+  }
+
+  async function tick() {
+    if (!running || active) return;
+    const request = new AbortController();
+    active = request;
+    const ctx = context(request.signal);
+    try {
+      if (!ctx) throw new FetchError('未选择机场', 'config');
+      if (mode === 'down' || mode === 'boot') {
+        cursor = 0;
+        consecutiveFails = 0;
+        publishTrail();
+      } else {
+        // 正在使用的源先按退避间隔重试，连续失败后立刻尝试余下的源。
+        try {
+          await pullOnce(ctx);
+          return;
+        } catch (e) {
+          if (request.signal.aborted) return;
+          lastError = e.message;
+          store.patch('feed', { lastError });
+          if (++consecutiveFails < FAILS_BEFORE_DOWNGRADE) return;
+          cursor++;
+          publishTrail();
+          if (cursor >= sources.length) throw e;
+        }
+      }
+      await walkChain(ctx);
+    } catch (e) {
+      if (!request.signal.aborted) enterDown(e.message || '未知错误');
+    } finally {
+      // 旧机场或旧配置的 finally 不能覆盖新一轮的定时器。
+      if (active === request) {
+        active = null;
+        scheduleNext();
+      }
+    }
+  }
+
+  function cancel() {
+    clearTimeout(timer);
+    active?.abort();
+    active = null;
+  }
+
+  function restartChain() {
+    cancel();
+    sources = buildSources();
+    cursor = 0;
+    mode = 'boot';
+    consecutiveFails = 0;
+    retryDelay = CHAIN_RETRY_INITIAL_MS;
+    chainRetryAt = lastSuccessAt = lastObservationAt = 0;
+    lastError = null;
+    sourceId = note = '';
+    tracker.reset();
+    store.patch('feed', {
+      state: mode, label: labelOf(mode), detail: '', sourceId: '',
+      count: 0, fetchedAt: 0, lastError: null, trail: [],
+    });
+    return tick();
+  }
+
+  /** 启动预算只控制启动幕。超时后仍由当前请求负责恢复或重试，不并发启动第二轮。 */
+  async function start() {
+    running = true;
+    let timeout;
+    const budget = new Promise((resolve) => { timeout = setTimeout(resolve, BOOT_BUDGET_MS); });
+    try {
+      await Promise.race([restartChain(), budget]);
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   function stop() {
     running = false;
-    clearTimeout(timer);
-    if (pollAbort) pollAbort.abort();
+    cancel();
   }
 
-  /**
-   * 主循环调用：推进追踪器（插值/外推）并产出渲染帧。
-   *
-   * **时间基准必须是墙钟（Date.now()），不能用 rAF 时间戳。** 两者一旦不同源，
-   * `now - tPrev` 是约 -1.77e12 的巨负数 → 插值/外推/陈旧判定/幽灵清理全变
-   * 死代码，表现为「飞机每隔 5 秒跳一下」，极难归因。状态栏快照年龄、信息卡
-   * 「最后更新」也同用这一只钟。
-   */
+  /** tracker 与观测时刻统一用墙钟，rAF 只提供帧间隔。 */
   function update(dtSec) {
-    const wall = Date.now();
-    const frame = tracker.frame(wall, dtSec);
-    // 只在架数真正变化时广播 —— 每帧广播会把侧栏 DOM 打爆
-    if (frame.length !== lastCount) {
-      lastCount = frame.length;
-      publishFeed({ count: frame.length });
-    }
+    const frame = tracker.frame(Date.now(), dtSec);
+    if (frame.length !== store.get().feed.count) store.patch('feed', { count: frame.length });
     return frame;
   }
 
-  /** 换机场：重置追踪器，链从头再来 */
-  function setAirport() {
-    restartChain(true);
-  }
-
   function setVisible(v) {
+    if (visible === v) return;
     visible = v;
-    // 重新可见时立刻拉一次，不必等满一个隐藏周期
-    if (v && running) scheduleNext(0);
-  }
-
-  /** 配置变更（如填入中继地址）：立即重试 */
-  function notifyConfigChanged() {
-    restartChain(true);
+    if (!active) scheduleNext(v ? 0 : nextInterval());
   }
 
   function status() {
     return {
-      mode,
-      sourceId,
-      note: noteText,
-      lastSuccessAt,
-      lastObservationAt,
-      lastError,
-      cursor,
+      mode, sourceId, note, lastSuccessAt, lastObservationAt, lastError, cursor,
       sources: sources.map((s) => ({ id: s.id, label: s.label, available: s.available() })),
     };
   }
 
   return {
-    start, stop, update, setAirport, setVisible, notifyConfigChanged, status,
+    start, stop, update, setVisible, status,
+    setAirport: restartChain, notifyConfigChanged: restartChain,
     getTracker: () => tracker,
     getMode: () => mode,
   };

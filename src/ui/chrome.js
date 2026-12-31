@@ -6,7 +6,8 @@
  * 页面文案统一简体中文；屏内是 ASCII（CRT 字符发生器的能力边界）。
  */
 
-import { VIEW } from '../config.js';
+import { validRelayUrl } from '../state/store.js';
+import { POLL, SOURCES, VIEW } from '../config.js';
 import { resText, agoText, group } from '../data/units.js';
 import { compass16 } from '../core/geo.js';
 
@@ -26,6 +27,8 @@ export function createChrome({ store, actions }) {
     fullBtn: el('fullBtn'),
     setBtn: el('setBtn'),
     panel: el('panel'),
+    fitBtn: el('fitBtn'),
+    mapWarning: el('mapWarning'),
     boot: el('boot'),
     bootLog: el('bootLog'),
     bootBar: el('bootBar'),
@@ -65,13 +68,14 @@ export function createChrome({ store, actions }) {
   const downBadge = document.createElement('div');
   downBadge.className = 'down-badge';
   downBadge.hidden = true;
-  downBadge.textContent = '数据中断';
+  downBadge.textContent = '数据中断 · 正在自动重试';
   refs.screenBox.append(downBadge);
 
   /* ── 事件绑定 ── */
   refs.airportBtn.addEventListener('click', () => actions.openPicker());
 
   refs.pauseBtn.addEventListener('click', () => actions.togglePause());
+  refs.fitBtn.addEventListener('click', () => actions.fitTargets());
   refs.resetBtn.addEventListener('click', () => actions.resetView());
   refs.shareBtn.addEventListener('click', () => actions.screenshot());
   refs.fullBtn.addEventListener('click', () => actions.toggleFullscreen());
@@ -100,25 +104,40 @@ export function createChrome({ store, actions }) {
     if (input) actions.setToggle(input.dataset.tg, input.checked);
   });
 
-  refs.relaySave.addEventListener('click', () => {
-    const v = refs.relayInput.value.trim();
-    actions.saveRelay(v);
-  });
+  function saveRelay() {
+    const url = refs.relayInput.value.trim();
+    if (!validRelayUrl(url)) {
+      refs.relayInput.setAttribute('aria-invalid', 'true');
+      refs.relayNote.textContent = '请输入有效的 http 或 https 地址，不含账号密码或 # 片段。留空可清除中继。';
+      refs.relayInput.focus();
+      return;
+    }
+    refs.relayInput.removeAttribute('aria-invalid');
+    actions.saveRelay(url);
+    syncRelay(store.get().relayUrl);
+  }
+
+  refs.relaySave.addEventListener('click', saveRelay);
   refs.relayInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
-      actions.saveRelay(refs.relayInput.value.trim());
+      saveRelay();
     }
   });
 
   /* ── 渲染 ── */
 
   function setAirport(airport) {
+    refs.mapWarning.hidden = true;
     refs.airportIcao.textContent = airport.icao;
     refs.airportIata.textContent = airport.iata;
     refs.airportName.textContent = airport.cn;
     refs.airportBtn.title = `${airport.cn} · ${airport.en}（${airport.icao}/${airport.iata}）`;
     document.title = `${airport.icao} ${airport.cn} · Pixel Radar`;
+  }
+
+  function setMapError() {
+    refs.mapWarning.hidden = false;
   }
 
   function setBoot(text, pct) {
@@ -161,11 +180,11 @@ export function createChrome({ store, actions }) {
       else if (hit.state === 'fail') li.dataset.state = 'fail';
       else if (hit.state === 'skip') li.dataset.state = 'skip';
 
-      if (id === 'relay') em.textContent = actions.getRelayUrl() ? (hit.state === 'active' ? '使用中' : '已配置') : '未配置';
-      else if (id === 'snapshot') em.textContent = hit.state === 'active' ? '使用中' : (hit.state === 'fail' ? '不可用' : '待探测');
-      else if (id === 'direct') em.textContent = hit.state === 'active' ? '使用中' : (hit.state === 'fail' ? '被跨域拦截' : '待探测');
-      else if (id === 'opensky') em.textContent = hit.state === 'active' ? '使用中'
-        : hit.state === 'fail' ? '不可用' : '待探测';
+      const probing = feed.state === 'boot' || feed.state === 'down' || feed.lastError;
+      if (hit.state === 'skip') em.textContent = '未配置';
+      else if (hit.state === 'fail') em.textContent = '不可用';
+      else if (hit.state === 'active') em.textContent = probing ? '探测中' : '使用中';
+      else em.textContent = '待探测';
     }
   }
 
@@ -182,12 +201,17 @@ export function createChrome({ store, actions }) {
     const { feed, view, resolution, fps, paused } = o;
     refs.sbs.source.textContent = `源 ${feed.sourceId || '—'}`;
     refs.sbs.age.textContent = feed.fetchedAt ? `更新 ${agoText(feed.fetchedAt)}` : '更新 —';
-    refs.sbs.count.textContent = `目标 ${feed.count || 0}`;
+    const staleMs = feed.state === 'snapshot' ? SOURCES.snapshotStaleMs : POLL.staleMs;
+    const delayed = !!feed.fetchedAt && Date.now() - feed.fetchedAt > staleMs;
+    refs.sbs.age.classList.toggle('is-delayed', delayed);
+    refs.sbs.age.title = feed.fetchedAt ? new Date(feed.fetchedAt).toLocaleString('zh-CN') : '';
+    refs.sbs.count.textContent = `屏内 ${o.visible} / ${o.count}`;
+    refs.fitBtn.disabled = !o.count;
     refs.sbs.view.textContent = `${view.ringKm}km · ${(view.kmPerPx * 1000).toFixed(0)} m/px`;
     refs.sbs.res.textContent = resText(resolution.w, resolution.h, resolution.scale);
     refs.sbs.fps.textContent = `${Math.round(fps)} fps`;
 
-    refs.sbs.mode.hidden = false;
+    refs.sbs.mode.hidden = !paused && feed.state !== 'down';
     if (paused) refs.sbs.mode.textContent = '已暂停';
     else if (feed.state === 'down') refs.sbs.mode.textContent = '数据中断 · 上游不可用，自动重试中';
     else refs.sbs.mode.textContent = '';
@@ -195,30 +219,45 @@ export function createChrome({ store, actions }) {
     refs.zoomRead.textContent = `${view.zoomMult.toFixed(view.zoomMult < 1 ? 2 : 1)}×`;
     refs.resNote.textContent = `逻辑分辨率 ${resolution.w}×${resolution.h} · ${resolution.scale}× 放大`;
 
-    refs.pauseBtn.textContent = paused ? '\u25b6' : '\u275a\u275a';
+    refs.pauseBtn.setAttribute('aria-label', paused ? '继续' : '暂停');
+    const [out, zoomIn] = refs.zoomSeg.querySelectorAll('button');
+    out.disabled = view.zoomIndex === 0;
+    zoomIn.disabled = view.zoomIndex === VIEW.zoomMults.length - 1;
     refs.pauseBtn.setAttribute('aria-pressed', paused ? 'true' : 'false');
   }
 
   /** 把设置回填到控件（启动时与恢复默认时调用） */
   function syncControls(s) {
     for (const btn of refs.ringSeg.querySelectorAll('button')) {
-      btn.classList.toggle('is-on', Number(btn.dataset.ring) === s.ringKm);
+      const checked = Number(btn.dataset.ring) === s.ringKm;
+      btn.classList.toggle('is-on', checked);
+      btn.setAttribute('aria-pressed', String(checked));
     }
     for (const btn of refs.scaleSeg.querySelectorAll('button')) {
-      btn.classList.toggle('is-on', Number(btn.dataset.scale) === s.scale);
+      const checked = Number(btn.dataset.scale) === s.scale;
+      btn.classList.toggle('is-on', checked);
+      btn.setAttribute('aria-pressed', String(checked));
     }
     for (const input of refs.toggles.querySelectorAll('input[data-tg]')) {
       input.checked = !!s[input.dataset.tg];
     }
-    if (refs.relayInput.value !== s.relayUrl) refs.relayInput.value = s.relayUrl || '';
-    refs.relayNote.textContent = s.relayUrl
+  }
+
+  function syncRelay(url) {
+    refs.relayInput.value = url;
+    refs.relayNote.textContent = url
       ? '已保存，将优先使用该中继。'
       : '留空则使用静态快照；快照不可用时报「数据中断」并自动重试，绝不造数。';
   }
 
+  syncRelay(store.get().relayUrl);
+
   function setPanelOpen(open) {
+    store.set({ panelOpen: open });
     document.getElementById('app').dataset.panel = open ? 'open' : 'collapsed';
-    refs.setBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    refs.setBtn.setAttribute('aria-expanded', String(open));
+    refs.setBtn.title = open ? '收起控制面板' : '展开控制面板';
+    refs.setBtn.setAttribute('aria-label', refs.setBtn.title);
   }
 
   function setCrtEnabled(on) {
@@ -227,7 +266,7 @@ export function createChrome({ store, actions }) {
 
   return {
     refs,
-    setAirport, setBoot, hideBoot, setFeed, setStats, setStatus,
+    setAirport, setMapError, setBoot, hideBoot, setFeed, setStats, setStatus,
     syncControls, setPanelOpen, setCrtEnabled,
   };
 }
